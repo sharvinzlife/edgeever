@@ -1199,11 +1199,11 @@ describe("public share image preview", () => {
   // Smallest well-formed JPEG the fake renderer returns.
   const resized = { bytes: JPEG, width: 960, height: 1200, quality: 70 };
 
-  const serveImage = (sqlite, environment, { id = "res_img", bytes = new Uint8Array([9, 9, 9, 9, 9]) } = {}) => {
+  const serveImage = (sqlite, environment, { id = "res_img", mime = "image/jpeg", bytes = new Uint8Array([9, 9, 9, 9, 9]) } = {}) => {
     sqlite.query(
       `INSERT INTO resources (id, memo_id, object_key, kind, mime_type, filename, byte_size)
-       VALUES (?, 'memo_source', ?, 'image', 'image/jpeg', 'photo.jpg', ?)`,
-    ).run(id, `${id}-key`, bytes.byteLength);
+       VALUES (?, 'memo_source', ?, 'image', ?, 'photo.jpg', ?)`,
+    ).run(id, `${id}-key`, mime, bytes.byteLength);
     environment.storage.resources = {
       get: async () => ({ body: new Blob([bytes]).stream(), size: bytes.byteLength, writeHttpMetadata: () => {} }),
     };
@@ -1225,30 +1225,48 @@ describe("public share image preview", () => {
       expect(response.headers.get("Cache-Control")).toBe("private, no-store");
       expect(response.headers.get("X-Robots-Tag")).toBe("noindex, nofollow, noarchive");
       expect(new Uint8Array(await response.arrayBuffer())).toEqual(JPEG);
-      expect(getCachedPreview(previewCacheKey("res_img", original.byteLength))).toBeDefined();
+      const updatedAt = sqlite.query("SELECT updated_at FROM resources WHERE id = 'res_img'").get().updated_at;
+      expect(getCachedPreview(previewCacheKey("res_img", original.byteLength, updatedAt))).toBeDefined();
     } finally {
       sqlite.close();
     }
   });
 
-  test("falls back to the original bytes when the renderer cannot decode the image", async () => {
-    clearPreviewCache();
+  test("404s a cover that is not a raster image, such as an SVG", async () => {
     const { sqlite, environment } = createDatabaseEnvironment();
     try {
-      const original = serveImage(sqlite, environment, { id: "res_broken", bytes: new TextEncoder().encode("not an image") });
-      environment.renderPreview = async () => null;
+      const svg = '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>';
+      sqlite.query(
+        `INSERT INTO resources (id, memo_id, object_key, kind, mime_type, filename, byte_size)
+         VALUES ('res_svg_cover', 'memo_source', 'svg-cover-key', 'image', 'image/svg+xml', 'diagram.svg', ?)`,
+      ).run(svg.length);
+      environment.storage.resources = {
+        get: async () => ({ body: new Blob([svg]).stream(), size: svg.length, writeHttpMetadata: () => {} }),
+      };
       const app = new Hono();
       registerPublicShareRoutes(app);
 
-      const response = await app.request(`/api/public/shares/${sourceToken}/resources/res_broken/preview`, {}, environment);
-      expect(response.status).toBe(200);
-      expect(new Uint8Array(await response.arrayBuffer())).toEqual(original);
+      const response = await app.request(`/api/public/shares/${sourceToken}/resources/res_svg_cover/preview`, {}, environment);
+      expect(response.status).toBe(404);
+      expect(await response.json()).toEqual({ error: { code: "not_found", message: "Shared resource not found" } });
     } finally {
       sqlite.close();
     }
   });
 
-  test("serves the original when no renderer is injected, as on the Cloudflare Worker", async () => {
+  // The fallback is /blob's own hardened response: same headers, so a stored
+  // SVG or HTML can never be served inline on the app origin.
+  const expectSameHeadersAsBlob = async (app, environment, id) => {
+    const blob = await app.request(`/api/public/shares/${sourceToken}/resources/${id}/blob`, {}, environment);
+    const preview = await app.request(`/api/public/shares/${sourceToken}/resources/${id}/preview`, {}, environment);
+    expect(preview.status).toBe(200);
+    for (const name of ["content-type", "content-disposition", "content-security-policy"]) {
+      expect(preview.headers.get(name)).toBe(blob.headers.get(name));
+    }
+    return preview;
+  };
+
+  test("falls back to /blob's hardened response when no renderer is injected", async () => {
     clearPreviewCache();
     const { sqlite, environment } = createDatabaseEnvironment();
     try {
@@ -1256,32 +1274,24 @@ describe("public share image preview", () => {
       const app = new Hono();
       registerPublicShareRoutes(app);
 
-      const response = await app.request(`/api/public/shares/${sourceToken}/resources/res_worker/preview`, {}, environment);
-      expect(response.status).toBe(200);
+      const response = await expectSameHeadersAsBlob(app, environment, "res_worker");
       expect(new Uint8Array(await response.arrayBuffer())).toEqual(original);
     } finally {
       sqlite.close();
     }
   });
 
-  test("streams a non-image resource unchanged", async () => {
+  test("falls back to /blob's hardened response when the renderer returns null", async () => {
+    clearPreviewCache();
     const { sqlite, environment } = createDatabaseEnvironment();
     try {
-      const original = new Uint8Array([1, 2, 3, 4, 5]);
-      sqlite.query(
-        `INSERT INTO resources (id, memo_id, object_key, kind, mime_type, filename, byte_size)
-         VALUES ('res_pdf', 'memo_source', 'pdf-key', 'attachment', 'application/pdf', 'doc.pdf', ?)`,
-      ).run(original.byteLength);
-      environment.storage.resources = {
-        get: async () => ({ body: new Blob([original]).stream(), size: original.byteLength, writeHttpMetadata: () => {} }),
-      };
+      serveImage(sqlite, environment, { id: "res_alpha", mime: "image/png" });
+      environment.renderPreview = async () => null;
       const app = new Hono();
       registerPublicShareRoutes(app);
 
-      const response = await app.request(`/api/public/shares/${sourceToken}/resources/res_pdf/preview`, {}, environment);
-      expect(response.status).toBe(200);
-      expect(response.headers.get("Content-Type")).toBe("application/pdf");
-      expect(new Uint8Array(await response.arrayBuffer())).toEqual(original);
+      const response = await expectSameHeadersAsBlob(app, environment, "res_alpha");
+      expect(response.headers.get("content-type")).toBe("image/png");
     } finally {
       sqlite.close();
     }

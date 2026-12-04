@@ -58,15 +58,16 @@ describe("renderPreview contract", () => {
 });
 
 describe("preview cache", () => {
-  test("keys on resource id and source size, so a replaced upload misses", () => {
-    expect(previewCacheKey("res_1", 100)).toBe("res_1:100");
-    expect(previewCacheKey("res_1", 100)).not.toBe(previewCacheKey("res_1", 101));
-    expect(previewCacheKey("res_1", 100)).not.toBe(previewCacheKey("res_2", 100));
+  test("keys on resource id, source size and updated_at, so a replaced upload misses", () => {
+    expect(previewCacheKey("res_1", 100, "2026-01-01T00:00:00.000Z")).toBe("res_1:100:2026-01-01T00:00:00.000Z");
+    expect(previewCacheKey("res_1", 100, "t1")).not.toBe(previewCacheKey("res_1", 101, "t1"));
+    expect(previewCacheKey("res_1", 100, "t1")).not.toBe(previewCacheKey("res_2", 100, "t1"));
+    expect(previewCacheKey("res_1", 100, "t1")).not.toBe(previewCacheKey("res_1", 100, "t2"));
   });
 
   test("stores and returns a derivative", () => {
     clearPreviewCache();
-    const key = previewCacheKey("res_cache", 42);
+    const key = previewCacheKey("res_cache", 42, "t1");
     expect(getCachedPreview(key)).toBeUndefined();
 
     putCachedPreview(key, { bytes: new Uint8Array([1, 2, 3]), width: 1, height: 1, quality: 82 });
@@ -76,14 +77,14 @@ describe("preview cache", () => {
   test("is bounded, evicting the oldest entries", () => {
     clearPreviewCache();
     for (let i = 0; i < 200; i += 1) {
-      putCachedPreview(previewCacheKey(`res_${i}`, i), {
+      putCachedPreview(previewCacheKey(`res_${i}`, i, "t1"), {
         bytes: new Uint8Array([i]),
         width: 1,
         height: 1,
         quality: 82,
       });
     }
-    expect(getCachedPreview(previewCacheKey("res_0", 0))).toBeUndefined();
-    expect(getCachedPreview(previewCacheKey("res_199", 199))).not.toBeUndefined();
+    expect(getCachedPreview(previewCacheKey("res_0", 0, "t1"))).toBeUndefined();
+    expect(getCachedPreview(previewCacheKey("res_199", 199, "t1"))).not.toBeUndefined();
   });
 });

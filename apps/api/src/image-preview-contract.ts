@@ -37,10 +37,11 @@ export type PreviewRenderer = (source: Uint8Array, logger?: PreviewLogger) => Pr
 
 const previewCache = new Map<string, PreviewImage>();
 
-// Keyed by resource id AND source size: resources are immutable per upload, but
-// `PUT /api/v1/resources/:id/blob` can replace one, and a size change is enough
-// to miss the stale entry.
-export const previewCacheKey = (resourceId: string, byteSize: number) => `${resourceId}:${byteSize}`;
+// Keyed by resource id, source size AND the row's updated_at: resources are
+// immutable per upload, but `PUT /api/v1/resources/:id/blob` can replace one
+// with different bytes of the same size, which updated_at still distinguishes.
+export const previewCacheKey = (resourceId: string, byteSize: number, updatedAt: string) =>
+  `${resourceId}:${byteSize}:${updatedAt}`;
 
 export const getCachedPreview = (key: string): PreviewImage | undefined => previewCache.get(key);
 

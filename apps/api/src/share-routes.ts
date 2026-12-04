@@ -26,6 +26,10 @@ import { generateSharePassword } from "./share-password";
 
 const SHARE_TOKEN_BYTES = 32;
 
+// The raster types a `og:image` preview is allowed to front for; anything else
+// (SVG, HTML, PDF) answers like an unknown resource.
+const PREVIEWABLE_MIME_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif", "image/avif"]);
+
 type MemoShareRow = {
   password_encrypted?: string | null;
   memo_id: string;
@@ -77,6 +81,7 @@ type SharedResourceRow = {
   mime_type: string | null;
   filename: string | null;
   byte_size: number;
+  updated_at: string;
   workspace_id: string;
   password_hash: string | null;
   expires_at: string | null;
@@ -151,7 +156,7 @@ const loadSharedResource = async (
 
   const resource = await c.env.storage.db.prepare(
     `SELECT r.object_key, r.storage_config_id, r.kind, r.mime_type, r.filename, r.byte_size,
-            ms.workspace_id, ms.password_hash, ms.expires_at
+            r.updated_at, ms.workspace_id, ms.password_hash, ms.expires_at
      FROM memo_shares ms
      INNER JOIN memos m ON m.id = ms.memo_id AND m.workspace_id = ms.workspace_id
      INNER JOIN resources r ON r.memo_id = m.id
@@ -332,55 +337,49 @@ export const registerPublicShareRoutes = (app: Hono<AppEnv>) => {
   // 1,073,160-byte 1440x1800 photo `/sd` attached previewed in WhatsApp with a
   // title and description but no image, while every cover under ~540 KB
   // previewed fine. The original resource is never modified — this route serves
-  // a derivative, or the original when no derivative can be produced.
+  // a derivative, or — when none can be produced — `/blob`'s own hardened
+  // response. Only raster types we can name are previews: a stored SVG or HTML
+  // served inline would run on the app origin.
   app.get("/api/public/shares/:token/resources/:resourceId/preview", async (c) => {
     const resource = await loadSharedResource(c, shareResourceNotFound);
     if (resource instanceof Response) return resource;
+    if (!resource.mime_type || !PREVIEWABLE_MIME_TYPES.has(resource.mime_type)) {
+      return shareResourceNotFound(c);
+    }
 
-    const source = await resolveObjectStorage(c.env, resource.storage_config_id);
-    const object = await source.store.get(resource.object_key);
-    if (!object) return shareResourceNotFound(c);
-
-    // Applied last so object metadata cannot overwrite them.
-    const withPreviewHeaders = (headers: Headers) => {
-      headers.set("Cache-Control", "private, no-store");
-      headers.set("X-Robots-Tag", "noindex, nofollow, noarchive");
-      headers.set("X-Content-Type-Options", "nosniff");
-      return headers;
-    };
+    // Our own headers only: a derivative never carries the object's metadata.
     const jpegResponse = (bytes: Uint8Array) => {
-      const headers = new Headers();
-      headers.set("Content-Type", "image/jpeg");
-      headers.set("Content-Length", String(bytes.byteLength));
-      return new Response(bytes as BodyInit, { headers: withPreviewHeaders(headers) });
-    };
-    const serveOriginal = (body: ReadableStream | Uint8Array) => {
-      const headers = new Headers();
-      object.writeHttpMetadata(headers);
-      headers.set("Content-Type", resource.mime_type ?? headers.get("Content-Type") ?? "application/octet-stream");
-      headers.set("Content-Length", String(resource.byte_size));
-      return new Response(body as BodyInit, { headers: withPreviewHeaders(headers) });
+      const headers = new Headers({
+        "Content-Type": "image/jpeg",
+        "Content-Length": String(bytes.byteLength),
+        "Cache-Control": "private, no-store",
+        "X-Robots-Tag": "noindex, nofollow, noarchive",
+        "X-Content-Type-Options": "nosniff",
+      });
+      return new Response(bytes as BodyInit, { headers });
     };
 
-    const cacheKey = previewCacheKey(c.req.param("resourceId"), resource.byte_size);
-    const cached = resource.kind === "image" ? getCachedPreview(cacheKey) : undefined;
+    const cacheKey = previewCacheKey(c.req.param("resourceId"), resource.byte_size, resource.updated_at);
+    const cached = getCachedPreview(cacheKey);
     if (cached) return jpegResponse(cached.bytes);
 
-    if (resource.kind === "image" && c.env.renderPreview) {
+    if (c.env.renderPreview) {
+      const source = await resolveObjectStorage(c.env, resource.storage_config_id);
+      const object = await source.store.get(resource.object_key);
+      if (!object) return shareResourceNotFound(c);
       const original = new Uint8Array(await new Response(object.body).arrayBuffer());
       const rendered = await c.env.renderPreview(original);
       if (rendered) {
         putCachedPreview(cacheKey, rendered);
         return jpegResponse(rendered.bytes);
       }
-      // No derivative could be produced — serve exactly what /blob serves, so a
-      // crawler never receives a broken image. The renderer logged the reason.
-      return serveOriginal(original);
+      // No derivative could be produced. The renderer logged the reason.
     }
 
-    // Not an image, or no renderer injected (the Cloudflare Worker): stream the
-    // resource the way /blob does.
-    return serveOriginal(object.body as ReadableStream);
+    // No renderer injected (the Cloudflare Worker) or no derivative: serve
+    // exactly what /blob serves, so a crawler never receives a broken image and
+    // no stored content escapes /blob's sandbox and attachment handling.
+    return serveSharedResource(c, resource);
   });
 };
 
