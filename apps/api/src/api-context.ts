@@ -1,12 +1,15 @@
 import type { Context } from "hono";
 import type { TokenNotebookAccess, TokenNotebookAccessLevel } from "@edgeever/shared";
 import type { CloudflareStorageBindings } from "./cloudflare-storage-adapter";
+import type { PreviewRenderer } from "./image-preview-contract";
 import type { StorageAdapter } from "./storage-contract";
 import type { PosterRenderRequest, requestPosterRender } from "./poster-render-service";
 
 export type Bindings = {
   /** Runtime driver for public-only egress; no platform-specific business logic. */
   publicNetworkFetch?: (input: string, init: RequestInit) => Promise<Response>;
+  /** Runtime driver for the og:image derivative; absent on the Worker, which serves originals. */
+  renderPreview?: PreviewRenderer;
   /** The only persistence dependency exposed to application code. */
   storage: StorageAdapter;
   enqueuePosterRender?: (input: PosterRenderRequest) => ReturnType<typeof requestPosterRender>;
@@ -46,7 +49,7 @@ export type Bindings = {
 export type WorkerBindings = Omit<
   Bindings,
   "storage" | "publicNetworkFetch" | "deploymentVersionCreatedAt"
-  | "enqueuePosterRender" | "connectPosterRenderEvents"
+  | "enqueuePosterRender" | "connectPosterRenderEvents" | "renderPreview"
 > & CloudflareStorageBindings & {
   ASSETS: Fetcher;
   CF_VERSION_METADATA?: { timestamp?: string };

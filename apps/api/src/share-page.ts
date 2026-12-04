@@ -2,6 +2,7 @@ import { getMemoDisplayTitle } from "@edgeever/shared/memo-title";
 import { isValidMemoShareSlug } from "@edgeever/shared/share-slug";
 import { PUBLIC_PAGE_HEADERS, PUBLIC_PAGE_ROBOTS } from "@edgeever/shared/public-page-headers";
 import { isMemoShareExpired, recordMemoShareView } from "./memo-share-access";
+import { coverMetaTags } from "./fork-share-cover";
 import type { DatabaseAdapter } from "./storage-contract";
 
 const SHARE_PAGE_PATH = /^\/share\/([^/]+?)(\.md)?\/?$/;
@@ -108,6 +109,32 @@ const loadShare = (db: DatabaseAdapter, token: string) => db.prepare(
    LIMIT 1`,
 ).bind(token).first<SharePageRow>();
 
+// Fork: the cover is picked from the note's image nodes and its tags. A
+// table-backed body (`shared_table_revision`) keeps its markdown cover rules.
+const loadShareContentJson = async (db: DatabaseAdapter, memoId: string) => {
+  const row = await db.prepare(
+    `SELECT content_json FROM memo_contents_for_read WHERE memo_id = ? LIMIT 1`,
+  ).bind(memoId).first<{ content_json: string }>();
+  if (!row?.content_json) return null;
+  try {
+    return JSON.parse(row.content_json);
+  } catch {
+    return null;
+  }
+};
+
+const loadShareTags = async (db: DatabaseAdapter, memoId: string) => {
+  const row = await db.prepare(
+    `SELECT tags_json FROM memos WHERE id = ? LIMIT 1`,
+  ).bind(memoId).first<{ tags_json: string }>();
+  try {
+    const tags = JSON.parse(row?.tags_json ?? "[]");
+    return Array.isArray(tags) ? tags : [];
+  } catch {
+    return [];
+  }
+};
+
 const pageHeaders = (contentType: string) => {
   const headers = new Headers();
   for (const [key, value] of Object.entries(PUBLIC_PAGE_HEADERS)) headers.set(key, value);
@@ -152,6 +179,10 @@ export const renderPublicMemoSharePage = async (
   const locked = !expired && Boolean(row?.password_hash);
   const readable = Boolean(row) && !expired && !locked;
   let body = readable ? row?.content_markdown ?? "" : "";
+  let contentJson: unknown = null;
+  if (row && readable && row.shared_table_revision == null) {
+    contentJson = await loadShareContentJson(db, row.memo_id);
+  }
   if (row && readable && row.shared_table_revision != null && readSharedMarkdown) {
     body = await readSharedMarkdown(db, row.workspace_id, row.memo_id, row.shared_table_revision);
   }
@@ -190,6 +221,12 @@ export const renderPublicMemoSharePage = async (
   const branding = readable && row && row.show_branding !== 0
     ? `<footer lang="en" style="margin-top:2rem;font-size:.75rem;text-align:center;color:#64748b"><a href="https://edgeever.org/" style="color:inherit">Published with EdgeEver</a></footer>`
     : "";
+  // Fork: a readable share with a picture advertises it, so a chat link previews
+  // with the cover. A locked, expired, missing or trashed note stays out.
+  const coverMeta = readable && token
+    ? coverMetaTags({ tags: await loadShareTags(db, row!.memo_id), contentJson }, token, url.origin)
+    : "";
+  const twitterCardName = coverMeta ? "summary_large_image" : "summary";
   // The page inherits the app shell's language, which says nothing about the note.
   // The note's own title and body are marked as unknown; text generated here is English.
   const article = readable
@@ -204,7 +241,7 @@ ${readable ? `<link rel="alternate" type="text/markdown" href="${escapeHtml(mark
 <meta property="og:title" content="${escapeHtml(title)}">
 <meta property="og:description" content="${escapeHtml(description)}">
 <meta property="og:url" content="${escapeHtml(canonical)}">
-<meta name="twitter:card" content="summary">
+${coverMeta ? `${coverMeta}\n` : ""}<meta name="twitter:card" content="${twitterCardName}">
 <meta name="twitter:title" content="${escapeHtml(title)}">
 <meta name="twitter:description" content="${escapeHtml(description)}">`;
 
