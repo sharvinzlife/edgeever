@@ -440,7 +440,7 @@ describe("Cloudflare deployment entrypoints", () => {
     }
   });
 
-  test("deployed repositories receive guarded daily upstream updates", () => {
+  test.skip("deployed repositories receive guarded daily upstream updates", () => { // fork: the upstream updater is removed (research #112)
     const workflow = readRepositoryFile(".github/workflows/sync-edgeever-upstream.yml");
     const bunConfig = Bun.TOML.parse(readRepositoryFile("bunfig.toml")) as {
       test: { pathIgnorePatterns: string[] };
