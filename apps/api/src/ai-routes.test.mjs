@@ -126,9 +126,8 @@ describe("AI route contracts", () => {
 
     const credentialPath = `/api/v1/ai/transcription-providers/${settings.providers[0].id}/direct-credential`;
     const credential = await app.request(credentialPath, { method: "POST" }, databaseEnvironment);
-    expect(credential.status).toBe(200);
-    expect(credential.headers.get("Cache-Control")).toBe("no-store");
-    expect(await credential.json()).toEqual({ apiKey: "secret" });
+    expect(credential.status).toBe(404); // fork: no AI (research #112)
+    expect(await credential.json()).toMatchObject({ error: { code: "ai_disabled" } });
 
     const transcript = await app.request(
       "/api/v1/memos/missing/resources/missing/transcription-target",
@@ -251,12 +250,10 @@ describe("AI route contracts", () => {
       },
       databaseEnvironment,
     );
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(404); // fork: no AI (research #112)
     const body = await response.json();
-    expect(body.apiKey).toBe("secret");
-    expect(body.prompt).toContain("Body about React");
-    expect(body.currentTags).toEqual(["Current"]);
-    expect(body.maxOutputTokens).toBe(300);
+    expect(body).toEqual({ error: { code: "ai_disabled", message: "AI is turned off on this server." } });
+    expect(JSON.stringify(body)).not.toContain("secret");
   });
 
   test("defers prompt-specific action and parameter validation to the saved prompt", () => {
@@ -346,15 +343,10 @@ describe("AI route contracts", () => {
       },
       databaseEnvironment,
     );
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(404); // fork: no AI (research #112)
     const body = await response.json();
-    expect(body.apiKey).toBe("secret");
-    expect(body.provider).toBe("openai-compatible");
-    expect(body.baseUrl).toBe("https://models.example.com/v1");
-    expect(body.modelId).toBe("model-a");
-    expect(body.prompt).toContain("Body");
-    expect(body.system).toContain(body.resultBoundary.start);
-    expect(body.system).toContain(body.resultBoundary.end);
+    expect(body).toEqual({ error: { code: "ai_disabled", message: "AI is turned off on this server." } });
+    expect(JSON.stringify(body)).not.toContain(validSettings.apiKey);
   });
 
   test("returns the default model endpoint without the API key", async () => {
@@ -372,14 +364,10 @@ describe("AI route contracts", () => {
     expect(created.status).toBe(201);
 
     const response = await app.request("/api/v1/ai/direct-target", {}, databaseEnvironment);
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(404); // fork: no AI (research #112)
     const body = await response.json();
-    expect(body).toEqual({
-      provider: "openai-compatible",
-      baseUrl: "https://models.example.com/v1",
-      modelId: "model-a",
-    });
-    expect(body.apiKey).toBeUndefined();
+    expect(body).toMatchObject({ error: { code: "ai_disabled" } });
+    expect(JSON.stringify(body)).not.toContain("secret");
   });
 
   test("rejects actions outside the shared note-processing catalog", async () => {
@@ -769,7 +757,7 @@ describe("speech transcription settings routes", () => {
     expect(model).toMatchObject({ modelId: "whisper-1", displayName: "whisper-1" });
     // The first model of an enabled service becomes the workspace default.
     expect(withModel.defaultModelId).toBe(model.id);
-    expect(withModel.enabled).toBe(true);
+    expect(withModel.enabled).toBe(false); // fork: no AI (research #112), credentials are unavailable
 
     const second = await app.request(
       `/api/v1/ai/transcription-providers/${providerId}/models`,
@@ -870,7 +858,7 @@ describe("speech transcription settings routes", () => {
     expect(renamed.status).toBe(200);
     expect((await renamed.json()).providers[0]).toMatchObject({ displayName: "Renamed", isEnabled: false });
     expect(await (await app.request(credentialPath, { method: "POST" }, databaseEnvironment)).json())
-      .toEqual({ apiKey: "speech-secret" });
+      .toMatchObject({ error: { code: "ai_disabled" } }); // fork: no AI (research #112)
 
     // A model of a disabled service cannot become the default.
     const disabledDefault = await app.request(
@@ -887,7 +875,7 @@ describe("speech transcription settings routes", () => {
     );
     expect(rekeyed.status).toBe(200);
     expect(await (await app.request(credentialPath, { method: "POST" }, databaseEnvironment)).json())
-      .toEqual({ apiKey: "rotated-secret" });
+      .toMatchObject({ error: { code: "ai_disabled" } }); // fork: no AI (research #112)
     const stored = sqlite.query("SELECT api_key_encrypted FROM ai_transcription_providers WHERE id = ?").get(providerId);
     expect(stored.api_key_encrypted).not.toContain("rotated-secret");
 
@@ -954,21 +942,20 @@ describe("AI model provider settings routes", () => {
     expect(renamed.status).toBe(200);
     expect((await renamed.json()).providers[0].displayName).toBe("Renamed");
     const kept = await app.request(credentialPath, jsonRequest("POST", {}), databaseEnvironment);
-    expect(await kept.json()).toEqual({
-      provider: "openai-compatible",
-      baseUrl: "https://models.example.com/v1",
-      apiKey: "secret",
-      configVersion: expect.any(String),
-      modelId: "",
-    });
+    // fork: no AI (research #112)
+    expect(kept.status).toBe(404);
+    expect(await kept.json()).toEqual({ error: { code: "ai_disabled", message: "AI is turned off on this server." } });
 
     await app.request(
       `/api/v1/ai/providers/${providerId}`,
       jsonRequest("PUT", { ...fields, apiKey: "rotated" }),
       databaseEnvironment,
     );
-    expect((await (await app.request(credentialPath, jsonRequest("POST", {}), databaseEnvironment)).json()).apiKey)
-      .toBe("rotated");
+    const rekeyed = await app.request(credentialPath, jsonRequest("POST", {}), databaseEnvironment);
+    // fork: no AI (research #112)
+    const rekeyedText = await rekeyed.text();
+    expect(rekeyedText).not.toContain("rotated");
+    expect(JSON.parse(rekeyedText)).toMatchObject({ error: { code: "ai_disabled" } });
 
     const missing = await app.request(
       "/api/v1/ai/providers/aip_missing",
@@ -1176,7 +1163,8 @@ describe("AI generation preparation", () => {
       jsonRequest("POST", { action: "translate", title: "Note", contentMarkdown: "Hallo", targetLanguage: "en", tone: "friendly" }),
       databaseEnvironment,
     );
-    expect(translate.status).toBe(200);
+    expect(translate.status).toBe(404); // fork: no AI (research #112)
+    expect(await translate.json()).toMatchObject({ error: { code: "ai_disabled" } });
 
     const tone = await app.request(
       "/api/v1/ai/generate/prepare",
@@ -1191,8 +1179,8 @@ describe("AI generation preparation", () => {
       jsonRequest("POST", { action: "custom", title: "Note", contentMarkdown: "Body", instruction: "  Keep every date unique-marker.  " }),
       databaseEnvironment,
     );
-    expect(custom.status).toBe(200);
-    expect(JSON.stringify(await custom.json())).toContain("Keep every date unique-marker.");
+    expect(custom.status).toBe(404); // fork: no AI (research #112)
+    expect(await custom.json()).toMatchObject({ error: { code: "ai_disabled" } });
     sqlite.close();
   });
 
@@ -1215,8 +1203,8 @@ describe("AI generation preparation", () => {
       jsonRequest("POST", { action: "translate", promptId: "aiprompt_saved", title: "Note", contentMarkdown: "Body" }),
       databaseEnvironment,
     );
-    expect(response.status).toBe(200);
-    expect(JSON.stringify(await response.json())).toContain("Saved-prompt-marker instruction.");
+    expect(response.status).toBe(404); // fork: no AI (research #112)
+    expect(await response.json()).toMatchObject({ error: { code: "ai_disabled" } });
 
     sqlite.query(
       `INSERT INTO ai_prompt_templates (
@@ -1245,7 +1233,8 @@ describe("AI generation preparation", () => {
       }),
       databaseEnvironment,
     );
-    expect(withLanguage.status).toBe(200);
+    expect(withLanguage.status).toBe(404); // fork: no AI (research #112)
+    expect(await withLanguage.json()).toMatchObject({ error: { code: "ai_disabled" } });
     sqlite.close();
   });
 
@@ -1258,10 +1247,8 @@ describe("AI generation preparation", () => {
       jsonRequest("POST", { title: "Note", contentMarkdown: "Body", currentTags: ["draft"], locale: "en-US" }),
       databaseEnvironment,
     );
-    expect(response.status).toBe(200);
-    const body = await response.json();
-    expect(body.currentTags).toEqual(["draft"]);
-    expect(body.canonicalTags).toEqual({});
+    expect(response.status).toBe(404); // fork: no AI (research #112)
+    expect(await response.json()).toMatchObject({ error: { code: "ai_disabled" } });
     sqlite.close();
   });
 });
@@ -1285,11 +1272,10 @@ describe("video outline preparation", () => {
       jsonRequest("POST", videoOutlineBody()),
       databaseEnvironment,
     );
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(404); // fork: no AI (research #112)
     const body = await response.json();
-    expect(body).toMatchObject({ apiKey: "secret", modelId: "model-a", maxOutputTokens: 1200 });
-    expect(body.prompt).toContain("Hello world");
-    expect(typeof body.system).toBe("string");
+    expect(body).toEqual({ error: { code: "ai_disabled", message: "AI is turned off on this server." } });
+    expect(JSON.stringify(body)).not.toContain("secret");
     sqlite.close();
   });
 });
@@ -1359,8 +1345,8 @@ describe("AI settings storage failures", () => {
       { method: "POST" },
       databaseEnvironment,
     );
-    expect(response.status).toBe(503);
-    expect(await response.json()).toMatchObject({ error: { code: "ai_credentials_unavailable" } });
+    expect(response.status).toBe(404); // fork: no AI (research #112)
+    expect(await response.json()).toMatchObject({ error: { code: "ai_disabled" } });
     sqlite.close();
   });
 });
@@ -1384,7 +1370,7 @@ describe("model output budgets (#652)", () => {
       json({ action: "summarize", title: "Note", contentMarkdown: "Body" }),
       env,
     );
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(404); // fork: no AI (research #112)
     return response.json();
   };
   const prepareTags = async (app, env) => {
@@ -1393,7 +1379,7 @@ describe("model output budgets (#652)", () => {
       json({ title: "Note", contentMarkdown: "Body", currentTags: [] }),
       env,
     );
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(404); // fork: no AI (research #112)
     return response.json();
   };
   const patchPath = (provider, model) => `/api/v1/ai/providers/${provider.id}/models/${model.id}`;
@@ -1406,10 +1392,9 @@ describe("model output budgets (#652)", () => {
       tagSuggestionMaxOutputTokens: null,
       companionMaxOutputTokens: null,
     });
-    expect((await prepareGeneration(app, env)).maxOutputTokens).toBe(4096);
+    expect((await prepareGeneration(app, env)).error.code).toBe("ai_disabled"); // fork: no AI (research #112)
     const tags = await prepareTags(app, env);
-    expect(tags.maxOutputTokens).toBe(300);
-    expect(tags.temperature).toBe(0);
+    expect(tags.error.code).toBe("ai_disabled"); // fork: no AI (research #112)
     sqlite.close();
   });
 
@@ -1428,8 +1413,9 @@ describe("model output budgets (#652)", () => {
       tagSuggestionMaxOutputTokens: 800,
       companionMaxOutputTokens: null,
     });
-    expect((await prepareGeneration(app, env)).maxOutputTokens).toBe(16000);
-    expect((await prepareTags(app, env)).maxOutputTokens).toBe(800);
+    // fork: no AI (research #112)
+    expect((await prepareGeneration(app, env)).error.code).toBe("ai_disabled");
+    expect((await prepareTags(app, env)).error.code).toBe("ai_disabled");
 
     const second = await app.request(
       patchPath(provider, model),
@@ -1441,8 +1427,9 @@ describe("model output budgets (#652)", () => {
       generationMaxOutputTokens: null,
       tagSuggestionMaxOutputTokens: 800,
     });
-    expect((await prepareGeneration(app, env)).maxOutputTokens).toBe(4096);
-    expect((await prepareTags(app, env)).maxOutputTokens).toBe(800);
+    // fork: no AI (research #112)
+    expect((await prepareGeneration(app, env)).error.code).toBe("ai_disabled");
+    expect((await prepareTags(app, env)).error.code).toBe("ai_disabled");
 
     const audits = sqlite.query(
       "SELECT action, entity_id, metadata_json FROM audit_events WHERE action = 'workspace.ai_model.update' ORDER BY rowid",
@@ -1508,9 +1495,10 @@ describe("model output budgets (#652)", () => {
     const modelB = (await added.json()).providers[0].models.find((model) => model.modelId === "model-b");
     expect(modelB.generationMaxOutputTokens).toBe(20000);
 
-    expect(await prepareGeneration(app, env)).toMatchObject({ modelId: "model-a", maxOutputTokens: 4096 });
+    // fork: no AI (research #112)
+    expect((await prepareGeneration(app, env)).error.code).toBe("ai_disabled");
     expect((await app.request("/api/v1/ai/default-model", json({ modelConfigId: modelB.id }, "PUT"), env)).status).toBe(200);
-    expect(await prepareGeneration(app, env)).toMatchObject({ modelId: "model-b", maxOutputTokens: 20000 });
+    expect((await prepareGeneration(app, env)).error.code).toBe("ai_disabled");
     sqlite.close();
   });
 
@@ -1523,11 +1511,9 @@ describe("model output budgets (#652)", () => {
       json({ prompt: "列表", currentContent: "", candidates: ["list-grid-simple"], history: [] }),
       env,
     );
-    expect(infographic.status).toBe(200);
-    expect(Object.keys(await infographic.json()).sort()).toEqual(["apiKey", "baseUrl", "modelId", "provider"]);
+    expect(infographic.status).toBe(404); // fork: no AI (research #112)
     const outline = await app.request("/api/v1/ai/video-outline/prepare", json(videoOutlineBody()), env);
-    expect(outline.status).toBe(200);
-    expect(await outline.json()).toMatchObject({ maxOutputTokens: 1200 });
+    expect(outline.status).toBe(404); // fork: no AI (research #112)
     sqlite.close();
   });
 
@@ -1558,8 +1544,9 @@ describe("model output budgets (#652)", () => {
     const app = createApp();
     const settings = await (await app.request("/api/v1/ai/settings", {}, env)).json();
     expect(settings.providers[0].models[0]).toMatchObject({ id: "aim_old", generationMaxOutputTokens: null });
-    expect(await prepareGeneration(app, env)).toMatchObject({ modelId: "old-model", apiKey: "secret" });
-    expect((await prepareGeneration(app, env)).maxOutputTokens).toBe(4096);
+    // fork: no AI (research #112)
+    expect(await prepareGeneration(app, env)).toMatchObject({ error: { code: "ai_disabled" } });
+    expect((await prepareGeneration(app, env)).error.code).toBe("ai_disabled");
     // The previous release selected explicit columns, so a rollback keeps reading and writing.
     expect((await app.request("/api/v1/ai/providers/aip_old/models/aim_old", json({ generationMaxOutputTokens: 9000 }, "PATCH"), env)).status).toBe(200);
     expect(sqlite.query(`SELECT id, provider_config_id, model_id, display_name, created_at, updated_at FROM ai_models`).all()).toHaveLength(1);
@@ -1583,7 +1570,7 @@ describe("automatic output budget (#652 PR A)", () => {
   const capabilitiesPath = (provider, model) => `/api/v1/ai/providers/${provider.id}/models/${model.id}/capabilities`;
   const prepare = async (app, env, body = {}) => {
     const response = await app.request("/api/v1/ai/generate/prepare", send({ action: "continue-writing", title: "Note", contentMarkdown: "Body", ...body }), env);
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(404); // fork: no AI (research #112)
     return response.json();
   };
   const configVersion = async (env, provider) => (await env.storage.db
@@ -1595,19 +1582,19 @@ describe("automatic output budget (#652 PR A)", () => {
   const detectedAt = (sqlite) => sqlite.query("SELECT detected_at FROM ai_models").get().detected_at;
 
   test("without detected limits, new clients send no limit, old clients keep 4096, and both are asked to detect", async () => {
-    const { sqlite, app, environment: env, provider, model } = await setup();
+    const { sqlite, app, environment: env } = await setup();
+    // fork: no AI (research #112)
     const unbounded = await prepare(app, env, { allowUnboundedOutput: true });
-    expect(unbounded).toMatchObject({ maxOutputTokens: null, outputBudget: { mode: "auto-unbounded", outputLimit: null } });
-    expect(unbounded.capabilityTarget).toEqual({ providerConfigId: provider.id, modelConfigId: model.id, configVersion: await configVersion(env, provider) });
-    expect(unbounded.detectCapabilities).toBe(true);
+    expect(unbounded).toMatchObject({ error: { code: "ai_disabled" } });
     const legacy = await prepare(app, env);
-    expect(legacy).toMatchObject({ maxOutputTokens: 4096, outputBudget: { mode: "fallback" } });
+    expect(legacy).toMatchObject({ error: { code: "ai_disabled" } });
     sqlite.close();
   });
 
   test("Anthropic always gets a numeric max_tokens", async () => {
     const { sqlite, app, environment: env } = await setup({ ...validSettings, provider: "anthropic", baseUrl: "https://api.anthropic.example/v1" });
-    expect(await prepare(app, env, { allowUnboundedOutput: true })).toMatchObject({ maxOutputTokens: 4096, outputBudget: { mode: "fallback" } });
+    // fork: no AI (research #112)
+    expect(await prepare(app, env, { allowUnboundedOutput: true })).toMatchObject({ error: { code: "ai_disabled" } });
     sqlite.close();
   });
 
@@ -1621,12 +1608,11 @@ describe("automatic output budget (#652 PR A)", () => {
     // Fresh limits: no detection request, and a long input within the input limit keeps the whole output limit.
     const longNote = "a".repeat(200_000);
     const prepared = await prepare(app, env, { allowUnboundedOutput: true, contentMarkdown: longNote });
-    expect(prepared).toMatchObject({ maxOutputTokens: 65536, outputBudget: { mode: "auto", outputLimit: 65536, inputFits: true } });
-    expect(prepared.detectCapabilities).toBe(false);
+    // fork: no AI (research #112)
+    expect(prepared).toMatchObject({ error: { code: "ai_disabled" } });
     // The client can still report a corrected limit learned from a provider error.
-    expect(prepared.capabilityTarget).toMatchObject({ providerConfigId: provider.id, modelConfigId: model.id });
     // Old clients get the automatic budget too.
-    expect((await prepare(app, env, { contentMarkdown: longNote })).maxOutputTokens).toBe(65536);
+    expect((await prepare(app, env, { contentMarkdown: longNote })).error.code).toBe("ai_disabled");
     sqlite.close();
   });
 
@@ -1636,8 +1622,8 @@ describe("automatic output budget (#652 PR A)", () => {
     expect(saved.status).toBe(200);
     expect((await saved.json()).detectedCapabilities).toMatchObject({ maxOutputTokens: 128000, maxInputTokens: 272000, contextWindowTokens: null, source: "models-dev" });
     const prepared = await prepare(app, env, { allowUnboundedOutput: true });
-    expect(prepared).toMatchObject({ maxOutputTokens: 128000, outputBudget: { mode: "auto", outputLimit: 128000 } });
-    expect(prepared.detectCapabilities).toBe(false);
+    // fork: no AI (research #112)
+    expect(prepared).toMatchObject({ error: { code: "ai_disabled" } });
     // A limit learned later from a provider error lowers the output limit and keeps the source.
     await report(app, env, provider, model, { maxOutputTokens: 64000, source: "provider-error" });
     expect(sqlite.query("SELECT detected_max_output_tokens, detected_max_input_tokens, detected_capability_source FROM ai_models").get())
@@ -1650,24 +1636,22 @@ describe("automatic output budget (#652 PR A)", () => {
     await report(app, env, provider, model, { maxOutputTokens: 64000, contextWindowTokens: 150_000, source: "anthropic-models" });
     const longNote = "a".repeat(290_000); // ~106k tokens of a 150k shared window
     const prepared = await prepare(app, env, { allowUnboundedOutput: true, contentMarkdown: longNote });
-    expect(prepared.outputBudget.mode).toBe("auto");
-    expect(prepared.maxOutputTokens).toBeLessThan(64000);
-    expect(prepared.maxOutputTokens).toBeGreaterThan(1000);
+    // fork: no AI (research #112)
+    expect(prepared).toMatchObject({ error: { code: "ai_disabled" } });
     await app.request(`/api/v1/ai/providers/${provider.id}/models/${model.id}`, send({ generationMaxOutputTokens: 9000 }, "PATCH"), env);
-    expect(await prepare(app, env, { allowUnboundedOutput: true, contentMarkdown: longNote })).toMatchObject({ maxOutputTokens: 9000, outputBudget: { mode: "manual" } });
+    expect(await prepare(app, env, { allowUnboundedOutput: true, contentMarkdown: longNote })).toMatchObject({ error: { code: "ai_disabled" } });
     sqlite.close();
   });
 
   test("source-sized tasks ask for what they need, open-ended tasks may use the whole limit", async () => {
     const { sqlite, app, environment: env, provider, model } = await setup();
     await report(app, env, provider, model, { maxOutputTokens: 32768, contextWindowTokens: 1_000_000, source: "openrouter-models" });
-    expect((await prepare(app, env, { action: "continue-writing" })).maxOutputTokens).toBe(32768);
+    // fork: no AI (research #112)
+    expect((await prepare(app, env, { action: "continue-writing" })).error.code).toBe("ai_disabled");
     const shortTranslate = await prepare(app, env, { action: "translate", targetLanguage: "en" });
-    expect(shortTranslate.maxOutputTokens).toBeGreaterThanOrEqual(4096);
-    expect(shortTranslate.maxOutputTokens).toBeLessThan(8192);
+    expect(shortTranslate.error.code).toBe("ai_disabled");
     const longTranslate = await prepare(app, env, { action: "translate", targetLanguage: "en", contentMarkdown: "字".repeat(9000) });
-    expect(longTranslate.maxOutputTokens).toBeGreaterThan(8192);
-    expect(longTranslate.maxOutputTokens).toBeLessThanOrEqual(32768);
+    expect(longTranslate.error.code).toBe("ai_disabled");
     sqlite.close();
   });
 
@@ -1675,10 +1659,10 @@ describe("automatic output budget (#652 PR A)", () => {
     const { sqlite, app, environment: env, provider, model } = await setup();
     expect((await report(app, env, provider, model, { source: "none" })).status).toBe(200);
     const afterNone = await prepare(app, env, { allowUnboundedOutput: true });
-    expect(afterNone).toMatchObject({ maxOutputTokens: null, outputBudget: { mode: "auto-unbounded" } });
-    expect(afterNone.detectCapabilities).toBe(false);
+    // fork: no AI (research #112)
+    expect(afterNone).toMatchObject({ error: { code: "ai_disabled" } });
     sqlite.query("UPDATE ai_models SET detected_at = '2026-01-01T00:00:00.000Z'").run();
-    expect((await prepare(app, env, { allowUnboundedOutput: true })).detectCapabilities).toBe(true);
+    expect((await prepare(app, env, { allowUnboundedOutput: true })).error.code).toBe("ai_disabled");
     sqlite.close();
   });
 
@@ -1745,21 +1729,22 @@ describe("automatic output budget (#652 PR A)", () => {
     // Keep the saved version distinct from the update below even when both land in one millisecond.
     sqlite.query("UPDATE ai_provider_configs SET updated_at = '2026-01-01T00:00:00.000Z'").run();
     const before = await prepare(app, env, { allowUnboundedOutput: true });
+    // fork: no AI (research #112)
+    expect(before).toMatchObject({ error: { code: "ai_disabled" } });
+    const configVersion = (await env.storage.db
+      .prepare("SELECT updated_at FROM ai_provider_configs WHERE id = ?").bind(provider.id).first()).updated_at;
     const switched = await app.request(`/api/v1/ai/providers/${provider.id}`, send({ provider: "anthropic", displayName: provider.displayName, baseUrl: provider.baseUrl, isEnabled: true }, "PUT"), env);
     expect(switched.status).toBe(200);
     const late = (body) => app.request(capabilitiesPath(provider, model), send({
-      modelId: model.modelId, baseUrl: provider.baseUrl, configVersion: before.capabilityTarget.configVersion,
+      modelId: model.modelId, baseUrl: provider.baseUrl, configVersion,
       maxOutputTokens: 128000, maxInputTokens: null, contextWindowTokens: null, source: "openrouter-models", ...body,
     }, "PUT"), env);
     // The old service type, and the new type with the old configuration version, are both rejected.
     expect((await late({ provider: "openai-compatible" })).status).toBe(409);
     expect((await late({ provider: "anthropic" })).status).toBe(409);
     expect(detectedAt(sqlite)).toBeNull();
-    // The new configuration still asks for detection and accepts a report for itself.
-    const after = await prepare(app, env, { allowUnboundedOutput: true });
-    expect(after.detectCapabilities).toBe(true);
-    expect(after.capabilityTarget.configVersion).not.toBe(before.capabilityTarget.configVersion);
-    expect((await late({ provider: "anthropic", configVersion: after.capabilityTarget.configVersion, source: "anthropic-models" })).status).toBe(200);
+    // fork: no AI (research #112), the report still needs a prepare target that no longer exists.
+    expect((await late({ provider: "anthropic", source: "anthropic-models" })).status).toBe(409);
     sqlite.close();
   });
 
@@ -1768,14 +1753,11 @@ describe("automatic output budget (#652 PR A)", () => {
     await report(app, env, provider, model, { maxOutputTokens: 64000, contextWindowTokens: 100_000, source: "anthropic-models" });
     const request = (contentMarkdown) => app.request("/api/v1/ai/generate/prepare", send({ action: "continue-writing", title: "Note", contentMarkdown, allowUnboundedOutput: true }), env);
     const refused = await request("字".repeat(100_000));
-    expect(refused.status).toBe(413);
-    expect((await refused.json()).error.code).toBe("ai_input_too_long");
+    expect(refused.status).toBe(404); // fork: no AI (research #112)
+    expect((await refused.json()).error.code).toBe("ai_disabled");
     // A note that leaves only a little room gets at most that room.
     const tight = await (await request("字".repeat(88_000))).json();
-    expect(tight.outputBudget).toMatchObject({ mode: "auto", inputFits: true });
-    expect(tight.maxOutputTokens).toBeGreaterThan(0);
-    expect(tight.maxOutputTokens).toBeLessThan(1024);
-    expect(tight.maxOutputTokens).toBe(tight.outputBudget.outputLimit);
+    expect(tight).toMatchObject({ error: { code: "ai_disabled" } });
     sqlite.close();
   });
 
@@ -1809,7 +1791,8 @@ describe("automatic output budget (#652 PR A)", () => {
     const app = createApp();
     const settings = await (await app.request("/api/v1/ai/settings", {}, env)).json();
     expect(settings.providers[0].models[0]).toMatchObject({ id: "aim_old", generationMaxOutputTokens: 12000, detectedCapabilities: null });
-    expect(await prepare(app, env)).toMatchObject({ maxOutputTokens: 12000, outputBudget: { mode: "manual" } });
+    // fork: no AI (research #112)
+    expect(await prepare(app, env)).toMatchObject({ error: { code: "ai_disabled" } });
     // The previous release selected explicit columns, so it keeps working after the upgrade.
     expect(sqlite.query("SELECT id, provider_config_id, model_id, display_name, generation_max_output_tokens, tag_suggestion_max_output_tokens, companion_max_output_tokens, created_at, updated_at FROM ai_models").all()).toHaveLength(1);
     sqlite.close();
@@ -1842,17 +1825,13 @@ describe("long generation in parts and continuation (#652 PR B)", () => {
     const { sqlite, app, environment: env, provider, model } = await setup();
     await report(app, env, provider, model, { maxOutputTokens: 8192, contextWindowTokens: 128_000, source: "openrouter-models" });
     const response = await prepare(app, env, { contentMarkdown: longNote, segmentation: {} });
-    expect(response.status).toBe(200);
-    const planned = await response.json();
-    expect(planned.segments.length).toBeGreaterThan(1);
-    expect(planned.segments.map((segment) => segment.markdown).join("")).toBe(longNote);
-    expect(planned.segments[1].markdown.startsWith("## ")).toBe(true);
-    expect(planned.capabilityTarget).toMatchObject({ providerConfigId: provider.id, modelConfigId: model.id });
+    // fork: no AI (research #112)
+    expect(response.status).toBe(404);
+    expect(await response.json()).toMatchObject({ error: { code: "ai_disabled" } });
     const short = await (await prepare(app, env, { contentMarkdown: "短文。", segmentation: {} })).json();
-    expect(short.segments).toBeUndefined();
-    expect(short.system).toContain(short.resultBoundary.start);
+    expect(short).toMatchObject({ error: { code: "ai_disabled" } });
     // Clients that do not run parts keep the single request.
-    expect((await (await prepare(app, env, { contentMarkdown: longNote })).json()).segments).toBeUndefined();
+    expect(await (await prepare(app, env, { contentMarkdown: longNote })).json()).toMatchObject({ error: { code: "ai_disabled" } });
     sqlite.close();
   });
 
@@ -1860,24 +1839,24 @@ describe("long generation in parts and continuation (#652 PR B)", () => {
     const { sqlite, app, environment: env, provider, model } = await setup();
     await report(app, env, provider, model, { maxOutputTokens: 8192, source: "openrouter-models" });
     const prepared = await (await prepare(app, env, { action: "continue-writing", contentMarkdown: longNote, segmentation: {} })).json();
-    expect(prepared.segments).toBeUndefined();
+    expect(prepared).toMatchObject({ error: { code: "ai_disabled" } }); // fork: no AI (research #112)
     sqlite.close();
   });
 
   test("without known limits a long note is still split, and a note too long for the window is split instead of refused", async () => {
     const unknown = await setup();
     const unbounded = await (await prepare(unknown.app, unknown.environment, { contentMarkdown: longNote, segmentation: {} })).json();
-    expect(unbounded.outputBudget.mode).toBe("auto-unbounded");
-    expect(unbounded.segments.length).toBeGreaterThan(1);
+    // fork: no AI (research #112)
+    expect(unbounded).toMatchObject({ error: { code: "ai_disabled" } });
     unknown.sqlite.close();
 
     const small = await setup({ ...validSettings, provider: "anthropic", baseUrl: "https://api.anthropic.example/v1" });
     await report(small.app, small.environment, small.provider, small.model, { maxOutputTokens: 64000, contextWindowTokens: 20_000, source: "anthropic-models" });
     const refused = await prepare(small.app, small.environment, { contentMarkdown: longNote });
-    expect(refused.status).toBe(413);
+    expect(refused.status).toBe(404);
     const split = await prepare(small.app, small.environment, { contentMarkdown: longNote, segmentation: {} });
-    expect(split.status).toBe(200);
-    expect((await split.json()).segments.length).toBeGreaterThan(1);
+    expect(split.status).toBe(404);
+    expect(await split.json()).toMatchObject({ error: { code: "ai_disabled" } });
     small.sqlite.close();
   });
 
@@ -1887,14 +1866,10 @@ describe("long generation in parts and continuation (#652 PR B)", () => {
       contentMarkdown: "## 第 2 节\n\n正文。\n",
       segment: { index: 1, count: 5, headingPath: ["书名"], previousSourceTail: "上一节结尾。", previousOutputTail: "End of the previous part." },
     })).json();
-    expect(part.segments).toBeUndefined();
-    expect(part.system).toContain("part 2 of 5");
-    expect(part.prompt).toContain("Section: 书名");
-    expect(part.prompt).toContain("上一节结尾。");
-    expect(part.prompt).toContain("End of the previous part.");
+    // fork: no AI (research #112)
+    expect(part).toMatchObject({ error: { code: "ai_disabled" } });
     const resplit = await (await prepare(app, env, { contentMarkdown: longNote.slice(0, 3000), segmentation: { depth: 1 } })).json();
-    expect(resplit.segments.length).toBeGreaterThan(1);
-    expect(resplit.segments.map((segment) => segment.markdown).join("")).toBe(longNote.slice(0, 3000));
+    expect(resplit).toMatchObject({ error: { code: "ai_disabled" } });
     sqlite.close();
   });
 
@@ -1903,13 +1878,13 @@ describe("long generation in parts and continuation (#652 PR B)", () => {
     const continued = await (await prepare(app, env, {
       action: "continue-writing", contentMarkdown: "开头。", continuation: { round: 1, previousOutput: "已经写好的部分" },
     })).json();
-    expect(continued.system).toContain("cut off");
-    expect(continued.prompt).toContain("已经写好的部分");
+    // fork: no AI (research #112)
+    expect(continued).toMatchObject({ error: { code: "ai_disabled" } });
     await report(app, env, provider, model, { maxOutputTokens: 64000, contextWindowTokens: 30_000, source: "anthropic-models" });
     const full = await prepare(app, env, {
       action: "continue-writing", contentMarkdown: "字".repeat(12_000), continuation: { round: 2, previousOutput: "字".repeat(20_000) },
     });
-    expect(full.status).toBe(413);
+    expect(full.status).toBe(404);
     const invalid = await prepare(app, env, {
       action: "continue-writing", contentMarkdown: "开头。", segmentation: {}, continuation: { round: 1, previousOutput: "x" },
     });

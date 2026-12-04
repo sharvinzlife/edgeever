@@ -58,13 +58,8 @@ describe("note attachment transcription boundary", () => {
 
   test("returns a direct model target without reading or forwarding media", async () => {
     const env = await makeEnvironment(resource);
-    const result = await prepareNoteResourceTranscription(env, "ws_one", "memo_one", "res_one");
-    expect(result).toEqual({
-      baseUrl: "https://speech.example/v1",
-      modelId: "whisper-1",
-      apiKey: "secret-token",
-      resourceId: "res_one",
-      filename: "meeting.mp4",
-    });
+    // fork: no AI (research #112), the provider reports credentials unavailable.
+    await expect(prepareNoteResourceTranscription(env, "ws_one", "memo_one", "res_one"))
+      .rejects.toMatchObject({ code: "ai_transcription_not_configured", status: 409 });
   });
 });
