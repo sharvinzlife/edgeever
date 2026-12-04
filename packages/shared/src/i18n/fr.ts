@@ -1,3 +1,4 @@
+import { calendarFr } from "./fork-calendar";
 import { noteImportFr } from "./note-import";
 import { memoTemplateSeedTranslations } from "../memo-template-seeds";
 
@@ -4391,6 +4392,7 @@ export const fr = {
       diagramReadOnlyHint: "L'édition visuelle de diagrammes est actuellement disponible sur le Web et sur ordinateur."
     }
   },
+  calendar: calendarFr, // fork: calendar
 } as const;
 
 export default fr;

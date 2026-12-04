@@ -1,3 +1,4 @@
+import { calendarRu } from "./fork-calendar";
 import { noteImportRu } from "./note-import";
 import { memoTemplateSeedTranslations } from "../memo-template-seeds";
 
@@ -4205,4 +4206,5 @@ export const ru = {
       diagramReadOnlyHint: "Визуальное редактирование диаграмм сейчас доступно в веб- и десктопном приложениях.",
     },
   },
+  calendar: calendarRu, // fork: calendar
 } as const;

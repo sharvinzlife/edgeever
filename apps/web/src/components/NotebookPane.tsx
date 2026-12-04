@@ -19,6 +19,7 @@ import {
   ArrowDownWideNarrow,
   Notebook as NotebookIcon,
   Tag,
+  CalendarDays, // fork: calendar
   Paperclip,
   Trash2,
   CloudOff,
@@ -512,6 +513,7 @@ export const NotebookPane = ({
   onMoveMemos,
   onBackToList,
   onOpenTags,
+  onOpenCalendar, // fork: calendar
   onOpenAssets,
   onOpenTemplates,
   pluginHost,
@@ -548,6 +550,7 @@ export const NotebookPane = ({
   onMoveMemos: (memoIds: string[], targetNotebookId: string) => void;
   onBackToList: () => void;
   onOpenTags: () => void;
+  onOpenCalendar: () => void; // fork: calendar
   onOpenAssets: () => void;
   onOpenTemplates: () => void;
   pluginHost: EdgeEverPluginHost;
@@ -752,6 +755,7 @@ export const NotebookPane = ({
       <TooltipProvider delayDuration={0} skipDelayDuration={0}>
         <nav className="grid shrink-0 grid-cols-2 gap-0.5 border-b border-slate-100 px-2 py-1 sm:grid-cols-3 lg:grid-cols-5" aria-label={t("notebookPane.secondaryEntries")}>
           <SidebarShortcutButton icon={<Tag className="h-4 w-4" />} label={t("mobileSheets.tags")} onClick={onOpenTags} />
+          <SidebarShortcutButton icon={<CalendarDays className="h-4 w-4" />} label={t("calendar.open")} onClick={onOpenCalendar} />{/* fork: calendar */}
           <SidebarShortcutButton icon={<Paperclip className="h-4 w-4" />} label={t("mobileSheets.assets")} onClick={onOpenAssets} />
           {showTemplateEntry && <SidebarShortcutButton icon={<LayoutTemplate className="h-4 w-4" />} label={t("nav.templates")} onClick={onOpenTemplates} />}
           <PluginToolbarMenu
@@ -980,6 +984,7 @@ export const NotebookPane = ({
                 onClick={onToggleCollapsed}
               />
               <SidebarRailButton icon={<Tag className="h-4 w-4" />} label={t("mobileSheets.tags")} onClick={onOpenTags} />
+              <SidebarRailButton icon={<CalendarDays className="h-4 w-4" />} label={t("calendar.open")} onClick={onOpenCalendar} />{/* fork: calendar */}
               <SidebarRailButton icon={<Paperclip className="h-4 w-4" />} label={t("mobileSheets.assets")} onClick={onOpenAssets} />
               {showTemplateEntry ? (
                 <SidebarRailButton icon={<LayoutTemplate className="h-4 w-4" />} label={t("nav.templates")} onClick={onOpenTemplates} />

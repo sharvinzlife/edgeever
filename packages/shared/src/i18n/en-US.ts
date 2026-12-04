@@ -1,4 +1,5 @@
 import { errorScreensEnUS } from "./error-screens-en-US";
+import { calendarEnUS } from "./fork-calendar";
 import { noteImportEnUS } from "./note-import";
 import { memoTemplateSeedTranslations } from "../memo-template-seeds";
 
@@ -4187,4 +4188,5 @@ export const enUS = {
       diagramReadOnlyHint: "Visual diagram editing is currently available on Web and desktop.",
     },
   },
+  calendar: calendarEnUS, // fork: calendar
 } as const;
