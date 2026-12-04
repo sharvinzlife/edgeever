@@ -6,7 +6,11 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
+import { registerNotebookRoutes } from "./notebook-routes.ts";
 import { hashPassword } from "./auth-crypto.ts";
+import { clearPreviewCache, getCachedPreview, previewCacheKey } from "./image-preview-contract.ts";
+import { deleteMemosRecord, emptyTrashMemosRecord, restoreMemosRecord } from "./memo-service.ts";
+import { renderPublicMemoSharePage } from "./share-page.ts";
 import { createSelfHostedStorageAdapter } from "./self-hosted-storage-adapter.ts";
 import { registerMemoShareRoutes, registerPublicShareRoutes } from "./share-routes.ts";
 
@@ -45,8 +49,10 @@ class SqliteD1Database {
   }
 
   async batch(statements) {
-    return this.db.transaction(() => statements.map((statement) =>
-      this.db.query(statement.sql).run(...statement.bindings)))();
+    return this.db.transaction(() => statements.map((statement) => {
+      const result = this.db.query(statement.sql).run(...statement.bindings);
+      return { results: [], success: true, meta: { changes: result.changes } };
+    }))();
   }
 }
 
@@ -448,14 +454,299 @@ const memberAuth = {
   role: "member",
 };
 
-const createShareApp = () => {
+// Fork: a trashed note keeps its share row, so a link already sent works again
+// on restore. The public routes must still answer a trashed note byte-identically
+// to an unknown token.
+const trashActor = { actorType: "user", actorId: null };
+
+const shareNotFoundBody = { error: { code: "not_found", message: "Shared note not found" } };
+
+const shareRowCount = (sqlite, memoId) =>
+  sqlite.query("SELECT COUNT(*) AS count FROM memo_shares WHERE memo_id = ?").get(memoId).count;
+
+describe("shares survive the trash", () => {
+  test("keeps the share row but answers the public link exactly like an unknown token", async () => {
+    const { sqlite, environment } = createDatabaseEnvironment();
+    try {
+      const app = new Hono();
+      registerPublicShareRoutes(app);
+      expect((await app.request(`/api/public/shares/${sourceToken}`, {}, environment)).status).toBe(200);
+
+      await deleteMemosRecord(environment, "ws_member", ["memo_source"], false, trashActor);
+
+      expect(sqlite.query("SELECT token FROM memo_shares WHERE memo_id = ?").get("memo_source")?.token).toBe(sourceToken);
+      const trashed = await app.request(`/api/public/shares/${sourceToken}`, {}, environment);
+      const unknown = await app.request(`/api/public/shares/${"z".repeat(43)}`, {}, environment);
+      expect(trashed.status).toBe(404);
+      expect(trashed.status).toBe(unknown.status);
+      const trashedBody = await trashed.json();
+      expect(trashedBody).toEqual(await unknown.json());
+      expect(trashedBody).toEqual(shareNotFoundBody);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  test("brings the same link back after restoring the note", async () => {
+    const { sqlite, environment } = createDatabaseEnvironment();
+    try {
+      const app = new Hono();
+      registerPublicShareRoutes(app);
+      await deleteMemosRecord(environment, "ws_member", ["memo_source"], false, trashActor);
+      expect((await app.request(`/api/public/shares/${sourceToken}`, {}, environment)).status).toBe(404);
+
+      await restoreMemosRecord(environment.storage.db, "ws_member", ["memo_source"], trashActor);
+
+      const response = await app.request(`/api/public/shares/${sourceToken}`, {}, environment);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ share: { title: "Source" } });
+      expect(sqlite.query("SELECT token FROM memo_shares WHERE memo_id = ?").get("memo_source").token).toBe(sourceToken);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  test("drops the share row on permanent delete", async () => {
+    const { sqlite, environment } = createDatabaseEnvironment();
+    try {
+      await deleteMemosRecord(environment, "ws_member", ["memo_source"], false, trashActor);
+      await deleteMemosRecord(environment, "ws_member", ["memo_source"], true, trashActor);
+      expect(shareRowCount(sqlite, "memo_source")).toBe(0);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  test("drops the kept share rows when the trash is emptied, leaving live shares alone", async () => {
+    const { sqlite, environment } = createDatabaseEnvironment();
+    try {
+      await deleteMemosRecord(environment, "ws_member", ["memo_source"], false, trashActor);
+      await emptyTrashMemosRecord(environment, "ws_member", trashActor);
+
+      expect(shareRowCount(sqlite, "memo_source")).toBe(0);
+      expect(sqlite.query("SELECT token FROM memo_shares WHERE memo_id = ?").get("memo_target")?.token).toBe(targetToken);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  test("a notebook cascade keeps the rows, so the link returns when the note is restored", async () => {
+    const { sqlite, environment } = createDatabaseEnvironment();
+    try {
+      const app = createShareApp();
+      registerNotebookRoutes(app);
+      const publicApp = new Hono();
+      registerPublicShareRoutes(publicApp);
+
+      const trashed = await app.request("/api/v1/notebooks/nb_member/trash", { method: "POST" }, environment);
+      expect(trashed.status).toBe(200);
+      expect(sqlite.query("SELECT is_deleted FROM memos WHERE id = 'memo_source'").get().is_deleted).toBe(1);
+      expect(shareRowCount(sqlite, "memo_source")).toBe(1);
+      expect((await publicApp.request(`/api/public/shares/${sourceToken}`, {}, environment)).status).toBe(404);
+
+      const restored = await app.request("/api/v1/notebooks/nb_member/restore", { method: "POST" }, environment);
+      expect(restored.status).toBe(200);
+      // Restoring a notebook does not restore its notes (upstream); restore the note itself.
+      await restoreMemosRecord(environment.storage.db, "ws_member", ["memo_source"], trashActor);
+      expect((await publicApp.request(`/api/public/shares/${sourceToken}`, {}, environment)).status).toBe(200);
+    } finally {
+      sqlite.close();
+    }
+  });
+});
+
+// Mirrors the shape authenticateApiToken builds (auth-service.ts): an API token
+// is an "agent" auth, and hasScopes only exempts kind === "user".
+const agentAuth = (scopes) => ({
+  kind: "agent",
+  actorType: "agent",
+  actorId: "tok_bot",
+  username: "bot",
+  displayName: "bot",
+  scopes,
+  workspaceId: "ws_member",
+  role: "member",
+  tokenId: "tok_bot",
+});
+
+const createAgentShareApp = (scopes) => {
+  const app = new Hono();
+  app.use("/api/v1/*", async (c, next) => {
+    c.set("auth", agentAuth(scopes));
+    await next();
+  });
+  registerPublicShareRoutes(app);
+  registerMemoShareRoutes(app);
+  return app;
+};
+
+const addOtherWorkspaceShare = (sqlite) => {
+  sqlite.query("INSERT INTO workspaces (id, name, is_personal) VALUES (?, ?, 1)").run("ws_other", "Other workspace");
+  sqlite.query("INSERT INTO notebooks (id, workspace_id, name) VALUES (?, ?, ?)").run("nb_other", "ws_other", "Inbox");
+  sqlite.query("INSERT INTO memos (id, workspace_id, notebook_id, title) VALUES (?, ?, ?, ?)")
+    .run("memo_other", "ws_other", "nb_other", "Other");
+  sqlite.query("INSERT INTO memo_contents (memo_id, content_json, content_markdown, content_hash) VALUES (?, ?, '', ?)")
+    .run("memo_other", JSON.stringify({ type: "doc", content: [] }), "memo_other-hash");
+  sqlite.query("INSERT INTO memo_shares (id, memo_id, workspace_id, token) VALUES (?, ?, ?, ?)")
+    .run("share_other", "memo_other", "ws_other", "f".repeat(43));
+  return "f".repeat(43);
+};
+
+describe("authenticated share resolve", () => {
+  test("resolves a share token to its note for an API token", async () => {
+    const { sqlite, environment } = createDatabaseEnvironment();
+    try {
+      const app = createAgentShareApp(["read:memos"]);
+      const response = await app.request(`/api/v1/shares/${sourceToken}`, {}, environment);
+
+      expect(response.status).toBe(200);
+      const body = await response.json();
+      expect(body.share).toMatchObject({
+        memoId: "memo_source",
+        title: "Source",
+        tags: [],
+        passwordProtected: false,
+        updatedAt: expect.any(String),
+      });
+      expect(body.share.contentJson.type).toBe("doc");
+      // The hash and the linked-memo token map must never leave the server.
+      expect(body.share).not.toHaveProperty("password");
+      expect(body.share).not.toHaveProperty("passwordHash");
+      expect(body.share).not.toHaveProperty("memoShareTokens");
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  test("resolves a password-protected share for the owner's token", async () => {
+    const { sqlite, environment } = createDatabaseEnvironment();
+    try {
+      sqlite.query("UPDATE memo_shares SET password_hash = ? WHERE token = ?").run(await hashPassword("secretPwd"), sourceToken);
+      const app = createAgentShareApp(["read:memos"]);
+
+      expect((await app.request(`/api/public/shares/${sourceToken}`, {}, environment)).status).toBe(403);
+      const response = await app.request(`/api/v1/shares/${sourceToken}`, {}, environment);
+      expect(response.status).toBe(200);
+      expect((await response.json()).share.passwordProtected).toBe(true);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  test("answers 404 for unknown, malformed and other-workspace tokens alike", async () => {
+    const { sqlite, environment } = createDatabaseEnvironment();
+    try {
+      const foreignToken = addOtherWorkspaceShare(sqlite);
+      const app = createAgentShareApp(["read:memos"]);
+      const bodies = new Set();
+      for (const token of ["z".repeat(43), "too-short", foreignToken]) {
+        const response = await app.request(`/api/v1/shares/${token}`, {}, environment);
+        expect(response.status).toBe(404);
+        bodies.add(JSON.stringify(await response.json()));
+      }
+      expect([...bodies]).toEqual([JSON.stringify(shareNotFoundBody)]);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  test("answers 404 once the note is trashed, and resolves again once restored", async () => {
+    const { sqlite, environment } = createDatabaseEnvironment();
+    try {
+      const app = createAgentShareApp(["read:memos"]);
+      await deleteMemosRecord(environment, "ws_member", ["memo_source"], false, trashActor);
+      expect((await app.request(`/api/v1/shares/${sourceToken}`, {}, environment)).status).toBe(404);
+      await restoreMemosRecord(environment.storage.db, "ws_member", ["memo_source"], trashActor);
+      expect((await app.request(`/api/v1/shares/${sourceToken}`, {}, environment)).status).toBe(200);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  test("requires the read:memos scope for API tokens", async () => {
+    const { sqlite, environment } = createDatabaseEnvironment();
+    try {
+      const response = await createAgentShareApp(["write:memos"]).request(`/api/v1/shares/${sourceToken}`, {}, environment);
+      expect(response.status).toBe(403);
+      expect(await response.json()).toEqual({
+        error: { code: "forbidden", message: "Missing required scope: read:memos" },
+      });
+    } finally {
+      sqlite.close();
+    }
+  });
+});
+
+describe("restore by share link", () => {
+  test("restores a trashed note and brings its public link back", async () => {
+    const { sqlite, environment } = createDatabaseEnvironment();
+    try {
+      const app = createAgentShareApp(["write:memos"]);
+      await deleteMemosRecord(environment, "ws_member", ["memo_source"], false, trashActor);
+
+      const response = await app.request(`/api/v1/shares/${sourceToken}/restore`, { method: "POST" }, environment);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ memoId: "memo_source", title: "Source", restored: true });
+      expect(sqlite.query("SELECT is_deleted FROM memos WHERE id = ?").get("memo_source").is_deleted).toBe(0);
+      expect((await app.request(`/api/public/shares/${sourceToken}`, {}, environment)).status).toBe(200);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  test("leaves a live note untouched", async () => {
+    const { sqlite, environment } = createDatabaseEnvironment();
+    try {
+      const response = await createAgentShareApp(["write:memos"])
+        .request(`/api/v1/shares/${sourceToken}/restore`, { method: "POST" }, environment);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ memoId: "memo_source", title: "Source", restored: false });
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  test("answers 404 for unknown, other-workspace and permanently deleted tokens alike", async () => {
+    const { sqlite, environment } = createDatabaseEnvironment();
+    try {
+      const foreignToken = addOtherWorkspaceShare(sqlite);
+      const app = createAgentShareApp(["write:memos"]);
+      await deleteMemosRecord(environment, "ws_member", ["memo_source"], false, trashActor);
+      await deleteMemosRecord(environment, "ws_member", ["memo_source"], true, trashActor);
+
+      for (const token of ["z".repeat(43), "too-short", foreignToken, sourceToken]) {
+        const response = await app.request(`/api/v1/shares/${token}/restore`, { method: "POST" }, environment);
+        expect(response.status).toBe(404);
+        expect(await response.json()).toEqual(shareNotFoundBody);
+      }
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  test("requires the write:memos scope for API tokens", async () => {
+    const { sqlite, environment } = createDatabaseEnvironment();
+    try {
+      const response = await createAgentShareApp(["read:memos"])
+        .request(`/api/v1/shares/${sourceToken}/restore`, { method: "POST" }, environment);
+      expect(response.status).toBe(403);
+      expect(await response.json()).toEqual({
+        error: { code: "forbidden", message: "Missing required scope: write:memos" },
+      });
+    } finally {
+      sqlite.close();
+    }
+  });
+});
+
+const createShareApp = (dependencies) => {
   const app = new Hono();
   app.use("/api/v1/*", async (c, next) => {
     c.set("auth", memberAuth);
     await next();
   });
   registerPublicShareRoutes(app);
-  registerMemoShareRoutes(app);
+  registerMemoShareRoutes(app, dependencies);
   return app;
 };
 
@@ -804,6 +1095,254 @@ test("public SVG previews use the same sandbox and preserve the original", async
   expect(response.headers.get("content-security-policy")).toBe("default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; sandbox");
   expect(await response.text()).toBe(svg);
   sqlite.close();
+});
+
+const shell = `<!doctype html><html lang="en"><head><meta charset="UTF-8" /><title>EdgeEver</title></head><body><div id="root"></div></body></html>`;
+
+const renderShareHtml = async (environment, token) => {
+  const page = await renderPublicMemoSharePage(
+    new Request(`https://note.example/share/${token}`),
+    environment.storage.db,
+    async () => new Response(shell, { headers: { "content-type": "text/html" } }),
+  );
+  return (await page.text());
+};
+
+const ogImageOf = (html) => html.match(/<meta property="og:image" content="([^"]+)">/)?.[1] ?? null;
+
+const addImageResource = (sqlite, id, memoId, contentJson, tags = []) => {
+  sqlite.query(
+    `INSERT INTO resources (id, memo_id, object_key, kind, mime_type, filename, byte_size)
+     VALUES (?, ?, ?, 'image', 'image/jpeg', 'photo.jpg', 1234)`,
+  ).run(id, memoId, `${id}-key`);
+  sqlite.query("UPDATE memo_contents SET content_json = ? WHERE memo_id = ?")
+    .run(JSON.stringify(contentJson), memoId);
+  sqlite.query("UPDATE memos SET tags_json = ? WHERE id = ?").run(JSON.stringify(tags), memoId);
+};
+
+const imageDoc = (...srcs) => ({
+  type: "doc",
+  content: [{ type: "paragraph", content: srcs.map((src) => ({ type: "image", attrs: { src } })) }],
+});
+
+describe("share page og:image", () => {
+  test("a readable share with a cover advertises its preview derivative and a large card", async () => {
+    const { sqlite, environment } = createDatabaseEnvironment();
+    try {
+      addImageResource(sqlite, "res_cover", "memo_source", imageDoc("/api/v1/resources/res_cover/blob"));
+      const html = await renderShareHtml(environment, sourceToken);
+      expect(ogImageOf(html)).toBe(
+        `https://note.example/api/public/shares/${sourceToken}/resources/res_cover/preview`,
+      );
+      expect(html).not.toContain("/resources/res_cover/blob");
+      expect(html).toContain('<meta name="twitter:card" content="summary_large_image">');
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  test("a note without images keeps the plain summary card and no og:image", async () => {
+    const { sqlite, environment } = createDatabaseEnvironment();
+    try {
+      const html = await renderShareHtml(environment, sourceToken);
+      expect(ogImageOf(html)).toBeNull();
+      expect(html).toContain('<meta name="twitter:card" content="summary">');
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  test("a cover tag names the poster for a video note that has no image node", async () => {
+    const { sqlite, environment } = createDatabaseEnvironment();
+    try {
+      addImageResource(sqlite, "res_poster", "memo_source", { type: "doc", content: [] }, ["cover:res_poster"]);
+      const html = await renderShareHtml(environment, sourceToken);
+      expect(ogImageOf(html)).toBe(
+        `https://note.example/api/public/shares/${sourceToken}/resources/res_poster/preview`,
+      );
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  test("a locked, expired or trashed share advertises no image", async () => {
+    const { sqlite, environment } = createDatabaseEnvironment();
+    try {
+      addImageResource(sqlite, "res_cover", "memo_source", imageDoc("/api/v1/resources/res_cover/blob"));
+
+      sqlite.query("UPDATE memo_shares SET password_hash = ? WHERE token = ?").run(await hashPassword("pw"), sourceToken);
+      const locked = await renderShareHtml(environment, sourceToken);
+      expect(ogImageOf(locked)).toBeNull();
+      expect(locked).not.toContain("summary_large_image");
+      sqlite.query("UPDATE memo_shares SET password_hash = NULL WHERE token = ?").run(sourceToken);
+
+      sqlite.query("UPDATE memo_shares SET expires_at = '2020-01-01T00:00:00.000Z' WHERE token = ?").run(sourceToken);
+      const expired = await renderShareHtml(environment, sourceToken);
+      expect(ogImageOf(expired)).toBeNull();
+      expect(expired).not.toContain("summary_large_image");
+      sqlite.query("UPDATE memo_shares SET expires_at = NULL WHERE token = ?").run(sourceToken);
+
+      await deleteMemosRecord(environment, "ws_member", ["memo_source"], false, trashActor);
+      const trashed = await renderShareHtml(environment, sourceToken);
+      expect(ogImageOf(trashed)).toBeNull();
+      expect(trashed).not.toContain("summary_large_image");
+    } finally {
+      sqlite.close();
+    }
+  });
+});
+
+// The /preview derivative exists because WhatsApp drops an og:image somewhere
+// over ~600 KB. A fake renderer keeps these assertions independent of libvips.
+describe("public share image preview", () => {
+  const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 4, 5, 6]);
+  // Smallest well-formed JPEG the fake renderer returns.
+  const resized = { bytes: JPEG, width: 960, height: 1200, quality: 70 };
+
+  const serveImage = (sqlite, environment, { id = "res_img", mime = "image/jpeg", bytes = new Uint8Array([9, 9, 9, 9, 9]) } = {}) => {
+    sqlite.query(
+      `INSERT INTO resources (id, memo_id, object_key, kind, mime_type, filename, byte_size)
+       VALUES (?, 'memo_source', ?, 'image', ?, 'photo.jpg', ?)`,
+    ).run(id, `${id}-key`, mime, bytes.byteLength);
+    environment.storage.resources = {
+      get: async () => ({ body: new Blob([bytes]).stream(), size: bytes.byteLength, writeHttpMetadata: () => {} }),
+    };
+    return bytes;
+  };
+
+  test("serves a resized JPEG derivative and caches it", async () => {
+    clearPreviewCache();
+    const { sqlite, environment } = createDatabaseEnvironment();
+    try {
+      const original = serveImage(sqlite, environment);
+      environment.renderPreview = async () => resized;
+      const app = new Hono();
+      registerPublicShareRoutes(app);
+
+      const response = await app.request(`/api/public/shares/${sourceToken}/resources/res_img/preview`, {}, environment);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("Content-Type")).toBe("image/jpeg");
+      expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+      expect(response.headers.get("X-Robots-Tag")).toBe("noindex, nofollow, noarchive");
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(JPEG);
+      const updatedAt = sqlite.query("SELECT updated_at FROM resources WHERE id = 'res_img'").get().updated_at;
+      expect(getCachedPreview(previewCacheKey("res_img", original.byteLength, updatedAt))).toBeDefined();
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  test("404s a cover that is not a raster image, such as an SVG", async () => {
+    const { sqlite, environment } = createDatabaseEnvironment();
+    try {
+      const svg = '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>';
+      sqlite.query(
+        `INSERT INTO resources (id, memo_id, object_key, kind, mime_type, filename, byte_size)
+         VALUES ('res_svg_cover', 'memo_source', 'svg-cover-key', 'image', 'image/svg+xml', 'diagram.svg', ?)`,
+      ).run(svg.length);
+      environment.storage.resources = {
+        get: async () => ({ body: new Blob([svg]).stream(), size: svg.length, writeHttpMetadata: () => {} }),
+      };
+      const app = new Hono();
+      registerPublicShareRoutes(app);
+
+      const response = await app.request(`/api/public/shares/${sourceToken}/resources/res_svg_cover/preview`, {}, environment);
+      expect(response.status).toBe(404);
+      expect(await response.json()).toEqual({ error: { code: "not_found", message: "Shared resource not found" } });
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  // The fallback is /blob's own hardened response: same headers, so a stored
+  // SVG or HTML can never be served inline on the app origin.
+  const expectSameHeadersAsBlob = async (app, environment, id) => {
+    const blob = await app.request(`/api/public/shares/${sourceToken}/resources/${id}/blob`, {}, environment);
+    const preview = await app.request(`/api/public/shares/${sourceToken}/resources/${id}/preview`, {}, environment);
+    expect(preview.status).toBe(200);
+    for (const name of ["content-type", "content-disposition", "content-security-policy"]) {
+      expect(preview.headers.get(name)).toBe(blob.headers.get(name));
+    }
+    return preview;
+  };
+
+  test("falls back to /blob's hardened response when no renderer is injected", async () => {
+    clearPreviewCache();
+    const { sqlite, environment } = createDatabaseEnvironment();
+    try {
+      const original = serveImage(sqlite, environment, { id: "res_worker" });
+      const app = new Hono();
+      registerPublicShareRoutes(app);
+
+      const response = await expectSameHeadersAsBlob(app, environment, "res_worker");
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(original);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  test("falls back to /blob's hardened response when the renderer returns null", async () => {
+    clearPreviewCache();
+    const { sqlite, environment } = createDatabaseEnvironment();
+    try {
+      serveImage(sqlite, environment, { id: "res_alpha", mime: "image/png" });
+      environment.renderPreview = async () => null;
+      const app = new Hono();
+      registerPublicShareRoutes(app);
+
+      const response = await expectSameHeadersAsBlob(app, environment, "res_alpha");
+      expect(response.headers.get("content-type")).toBe("image/png");
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  test("serves nothing for a locked share, exactly like /blob", async () => {
+    const { sqlite, environment } = createDatabaseEnvironment();
+    try {
+      serveImage(sqlite, environment, { id: "res_locked" });
+      sqlite.query("UPDATE memo_shares SET password_hash = ? WHERE token = ?").run(await hashPassword("secretPwd"), sourceToken);
+      const app = new Hono();
+      registerPublicShareRoutes(app);
+
+      for (const path of [`/api/public/shares/${sourceToken}/resources/res_locked/preview`,
+        `/api/public/shares/${sourceToken}/resources/res_locked/blob`]) {
+        const response = await app.request(path, {}, environment);
+        expect(response.status).toBe(403);
+        expect(await response.json()).toEqual({
+          error: { code: "share_password_required", message: "Password required to view this shared note" },
+        });
+      }
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  test("404s like /blob for an unknown resource, a trashed note, an expired link and a malformed token", async () => {
+    const { sqlite, environment } = createDatabaseEnvironment();
+    try {
+      serveImage(sqlite, environment, { id: "res_hidden" });
+      const app = new Hono();
+      registerPublicShareRoutes(app);
+      const preview = (token, id = "res_hidden") => app.request(
+        `/api/public/shares/${token}/resources/${id}/preview`, {}, environment,
+      );
+
+      const unknown = await preview(sourceToken, "res_missing");
+      expect(unknown.status).toBe(404);
+      expect(await unknown.json()).toEqual({ error: { code: "not_found", message: "Shared resource not found" } });
+      expect((await preview("short")).status).toBe(404);
+
+      await deleteMemosRecord(environment, "ws_member", ["memo_source"], false, trashActor);
+      expect((await preview(sourceToken)).status).toBe(404);
+      await restoreMemosRecord(environment.storage.db, "ws_member", ["memo_source"], trashActor);
+
+      sqlite.query("UPDATE memo_shares SET expires_at = '2020-01-01T00:00:00.000Z' WHERE token = ?").run(sourceToken);
+      expect((await preview(sourceToken)).status).toBe(410);
+    } finally {
+      sqlite.close();
+    }
+  });
 });
 
 describe("custom memo share addresses", () => {

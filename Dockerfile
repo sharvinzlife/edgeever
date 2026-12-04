@@ -66,6 +66,12 @@ LABEL org.opencontainers.image.title="EdgeEver" \
       org.opencontainers.image.description="Self-hosted notes and knowledge management" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 
+# libvips builds the og:image preview derivative (image-preview.ts). The runtime
+# stage ships a single bundled server with no installed packages, so a native npm
+# module could not load here; an Alpine package adds a real binary instead.
+# Pinned to the base image's vips 8.16.1 so a rebuild cannot drift under it.
+RUN apk add --no-cache vips-tools=8.16.1-r0
+
 COPY --from=build /app/dist/self-hosted/self-hosted-server.js ./scripts/self-hosted-server.js
 COPY --link --from=build /app/web-stable /app/apps/web/dist
 COPY --link --from=build /app/apps/web/dist /app/apps/web/dist

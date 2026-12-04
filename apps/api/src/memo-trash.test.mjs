@@ -200,7 +200,7 @@ describe("moving a notebook tree to trash", () => {
     expect(memoState(sqlite, otherNote.memo.id).is_deleted).toBe(0);
     expect(await listedIds(target, "?trash=1")).toContain(leafNote.memo.id);
     expect(memoRowCounts(sqlite, leafNote.memo.id)).toMatchObject({
-      memo_contents: 1, memo_revisions: 1, resources: 2, memo_search_documents: 0, memo_shares: 0,
+      memo_contents: 1, memo_revisions: 1, resources: 2, memo_search_documents: 0, memo_shares: 1,
     });
     expect(target.storedFiles()).toEqual(files);
     expect(sqlite.query("SELECT entity_type, operation FROM mobile_sync_changes WHERE id > ? AND entity_id IN (?, ?) ORDER BY id")
@@ -251,7 +251,7 @@ describe("moving a notebook tree to trash", () => {
 });
 
 describe("moving notes to trash", () => {
-  test("keeps content, files and revisions but removes the note from lists, search and sharing", async () => {
+  test("keeps content, files and revisions but removes the note from lists and search", async () => {
     const target = installation();
     const note = await createNote(target);
     const filesBefore = target.storedFiles();
@@ -262,9 +262,10 @@ describe("moving notes to trash", () => {
 
     expect(response).toEqual({ status: 200, body: { ok: true } });
     expect(memoState(target.sqlite, note.memo.id)).toMatchObject({ is_deleted: 1, deleted_at: expect.any(String) });
+    // Fork: the share row survives the trash, so restoring the note brings its link back.
     expect(memoRowCounts(target.sqlite, note.memo.id)).toEqual({
       memos: 1, memo_contents: 1, memo_revisions: 1, resources: 2, memo_tags: 1,
-      memo_search_documents: 0, memo_shares: 0,
+      memo_search_documents: 0, memo_shares: 1,
     });
     expect(target.sqlite.query("SELECT DISTINCT is_deleted FROM resources WHERE memo_id = ?").all(note.memo.id))
       .toEqual([{ is_deleted: 1 }]);
@@ -330,8 +331,8 @@ describe("restoring notes from trash", () => {
     expect(await listedIds(target, "?q=tent")).toEqual([note.memo.id]);
     expect(await listedIds(target, "?tag=travel")).toEqual([note.memo.id]);
     expect(await listedIds(target, "?trash=1")).toEqual([]);
-    // The public share link is not recreated.
-    expect(countRows(target.sqlite, "memo_shares", note.memo.id)).toBe(0);
+    // Fork: the share row survived the trash, so the same link works again.
+    expect(countRows(target.sqlite, "memo_shares", note.memo.id)).toBe(1);
     expect(auditEvents(target.sqlite, "memo.restore")).toEqual([{
       actor_type: "user", actor_id: "usr_owner", entity_type: "memo", entity_id: note.memo.id,
       metadata: { fromNotebookId: "nb_trips", toNotebookId: "nb_trips" },
