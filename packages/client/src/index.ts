@@ -1,13 +1,16 @@
+import type { ImportMemosInput, ImportMemosResponse } from "@edgeever/shared/note-import/types";
+import type { NotebookUpdateInput } from "@edgeever/shared";
 import {
-  isAiCorsFailure,
-  parseAiDirectTarget,
   parsePreparedAiGeneration,
-  probeAiProviderCors,
   streamDirectAiGeneration,
 } from "./ai-direct-stream";
+import type { AiRunRequest } from "./ai-long-generation";
+import { throwIfAborted } from "./abort-signal";
+import { createBackupRestoreEndpoints } from "./backup-restore-client";
+import { ApiRequestError, createRequestTransport, type EdgeEverClientRequestContext } from "./request-transport";
+import { createResourceTransfer, type ResourceResponse } from "./resource-transfer";
 
 import { createPluginCapabilities } from './plugin-capabilities';
-import { aiDirectTargetKey } from "@edgeever/shared";
 import type {
   CompanionMemory,
   CompanionDiscoverySettings,
@@ -20,20 +23,42 @@ import type {
   CompanionEvent,
   CompanionToolExecuteResult,
   ApiToken,
+  TokenNotebookAccess,
+  TokenNotebookAccessLevel,
   AuthSession,
   LoginInput,
+  LoginMfaInput,
+  MfaChallenge,
+  TotpBatchConfirmInput,
+  TotpConfirmResponse,
+  TotpReauthInput,
+  TotpRecoveryCodesResponse,
+  TotpSetupResponse,
+  TotpSetupVerifyInput,
+  TotpStatus,
   LoginDeviceSession,
   InstanceUser,
   CreatedApiToken,
-  JsonBackupMemo,
-  JsonBackupNotebook,
-  JsonBackupAiPrompt,
   JsonBackupRevision,
+  BackupState,
+  BackupVersion,
   MemoDetail,
   MemoEditSession,
   MemoRevision,
   MemoSummary,
   MemoShare,
+  NotebookShare,
+  PublicNotebookShare,
+  NotebookSiteUpdate,
+  NotebookSiteSearchResult,
+  NotebookSiteExclusions,
+  NotebookSiteContents,
+  MemoNotebookSite,
+  NotebookSiteMemoPreview,
+  ManagedMemoShare,
+  PublicTableForm,
+  TableFormSettings,
+  TableFormUpdateInput,
   MemoTemplate,
   ScheduledTask,
   ScheduledTaskRun,
@@ -44,20 +69,26 @@ import type {
   ResourceListItem,
   ResourceStorageSummary,
   ObjectStorageSettings,
+  AccountNoteProse,
+  NoteProsePatch,
   PublicMemoShare,
   TagSummary,
   TiptapDoc,
   AiSettings,
-  AiDiscoveredModel,
+  AiTranscriptionSettings,
   AiProvider,
+  AiTranscriptionStandard,
   AiPromptTemplate,
   AiPromptTemplateCreateInput,
+  AiModelConfigUpdateInput,
+  AiModelCapabilities,
+  AiModelCapabilityLimits,
   AiPromptTemplateUpdateInput,
   AiStreamEvent,
   AiGenerateInput,
-  AiTagSuggestionPromptUpdateInput,
+  InfographicAgentEvent,
+  InfographicAgentRequest,
   AiTagSuggestionsRequestInput,
-  AiTagSuggestionsResponse,
   SyncBootstrapResponse,
   SyncChange,
   SyncChangesResponse,
@@ -67,67 +98,47 @@ import type {
   PluginPublicFetchResponse,
 } from "@edgeever/shared";
 
-const MAX_SINGLE_REQUEST_UPLOAD_BYTES = 5 * 1024 * 1024;
-
-async function consumeEventStream<T>(body: ReadableStream<Uint8Array>, onEvent: (event: T) => void) {
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  const emit = (frame: string) => {
-    const data = frame.split("\n").find(line => line.startsWith("data: "))?.slice(6);
-    if (data) onEvent(JSON.parse(data) as T);
-  };
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      buffer += decoder.decode(value, { stream: !done });
-      const frames = buffer.split("\n\n");
-      buffer = frames.pop() ?? "";
-      for (const frame of frames) emit(frame);
-      if (done) break;
-    }
-    if (buffer) emit(buffer);
-  } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
-}
-
-export type EdgeEverClientRequestContext = {
-  path: string;
-  token?: string;
-};
+export { MAX_SINGLE_REQUEST_UPLOAD_BYTES } from "./resource-transfer";
+export type { MultipartResourceUploadSource, ResourceResponse, ResourceUploadResponse } from "./resource-transfer";
+export { ApiRequestError } from "./request-transport";
+export type { ApiResponseDiagnostics, EdgeEverClientRequestContext } from "./request-transport";
 
 export type EdgeEverClientOptions = {
   baseUrl?: string | (() => string);
   token?: string | null | (() => string | null | undefined);
   fetch?: typeof fetch;
-  /** Native/desktop note AI and Agent calls the model API directly after a short prepare hop. */
+  /** @deprecated All AI generation now uses client-direct transport. */
   directAiGeneration?: boolean;
-  /**
-   * Browser-only: probe whether the model host allows CORS, then direct-connect.
-   * Falls back to the instance proxy without using a prepared API key when CORS is blocked.
-   */
+  /** @deprecated Use allowAiServerFallback for browser transports. */
   tryDirectAiGeneration?: boolean;
+  /** Web only: retry initial network/CORS failures through the instance. */
+  allowAiServerFallback?: boolean;
   /** Used only for the model provider request; defaults to `fetch`. */
   providerFetch?: typeof fetch;
+  /**
+   * Reads the public models.dev catalogue when a model service reports no limits (#652);
+   * defaults to the global `fetch`, and `null` turns the fallback off.
+   */
+  modelCatalogFetch?: typeof fetch | null;
   beforeRequest?: (context: EdgeEverClientRequestContext) => void | Promise<void>;
   shouldAttachToken?: (path: string) => boolean;
   onUnauthorized?: (context: EdgeEverClientRequestContext) => void | Promise<void>;
 };
 
-export type MultipartResourceUploadSource = {
-  filename: string;
-  mimeType: string;
-  byteSize: number;
-  readPart: (start: number, end: number) => Promise<Blob>;
-};
-
 export type InstanceHealth = {
   ok: true;
+  tableSchemaVersion?: number;
   name: string;
   runtime?: string | null;
   containerImageSource?: "official-ghcr" | "official-cn-mirror" | "custom" | "unknown" | string | null;
   authMode?: string | null;
   build?: string | null;
   deployment?: DeploymentMetadata | null;
+  deploymentVersionCreatedAt?: string | null;
+  /** Self-hosted images only: when the container image was built. */
+  buildCreatedAt?: string | null;
+  /** Self-hosted images only: how the container image was built, not how it was deployed. */
+  buildProvenance?: DeploymentMetadata | null;
   migration?: string | null;
   storage?: {
     database?: "d1" | "sqlite" | string | null;
@@ -142,7 +153,7 @@ export type InstanceRelease = {
 };
 
 export type MemoFilterMode = "all" | "tagged" | "untagged" | "pinned";
-export type MemoSortMode = "updated-desc" | "created-desc" | "title-asc";
+export type MemoSortMode = "updated-desc" | "updated-asc" | "created-desc" | "created-asc" | "title-asc" | "title-desc";
 
 export type ListNotebooksResponse = {
   notebooks: Notebook[];
@@ -150,7 +161,7 @@ export type ListNotebooksResponse = {
 
 export type ListMemosResponse = {
   memos: MemoSummary[];
-  totalCount: number;
+  totalCount?: number;
   nextCursor: string | null;
 };
 
@@ -170,6 +181,15 @@ export type ListTagsResponse = {
 export type ListApiTokensResponse = {
   apiTokens: ApiToken[];
   availableScopes: string[];
+};
+
+export type ApiTokenUpdateResponse = {
+  apiToken: ApiToken;
+};
+
+export type InstanceStorageUsageResponse = {
+  summary: ResourceStorageSummary;
+  users: { userId: string; summary: ResourceStorageSummary }[];
 };
 
 export type ListUsersResponse = {
@@ -244,6 +264,11 @@ export type MemoShareResponse = {
   share: MemoShare | null;
 };
 
+export type ListMemoSharesResponse = {
+  shares: ManagedMemoShare[];
+  nextOffset: number | null;
+};
+
 export type PublicMemoShareResponse = {
   share: PublicMemoShare;
 };
@@ -252,26 +277,12 @@ export type NotebookResponse = {
   notebook: Notebook;
 };
 
-export type ResourceResponse = {
-  resource: Resource;
-};
-
-export type ResourceUploadResponse = {
-  upload: {
-    id: string;
-    resourceId: string;
-    partSize: number;
-    partCount: number;
-    byteSize: number;
-    expiresAt: string;
-  };
-};
-
 export type MarkdownExportPage = {
   memos: MemoDetail[];
   resources: Resource[];
-  totalCount: number;
+  totalCount?: number;
   nextOffset: number | null;
+  nextCursor?: string | null;
 };
 
 export type JsonBackupPage = MarkdownExportPage & {
@@ -295,6 +306,23 @@ export type AiProviderUpdatePayload = {
   isEnabled: boolean;
 };
 
+export type AiTranscriptionProviderCreatePayload = {
+  provider: AiTranscriptionStandard;
+  displayName: string;
+  baseUrl: string;
+  apiKey: string;
+  isEnabled: boolean;
+  initialModelId?: string;
+};
+
+export type AiTranscriptionProviderUpdatePayload = {
+  provider: AiTranscriptionStandard;
+  displayName: string;
+  baseUrl: string;
+  apiKey?: string;
+  isEnabled: boolean;
+};
+
 /** @deprecated Use SyncBootstrapResponse; kept for mobile source compatibility. */
 export type MobileSyncBootstrapPage = SyncBootstrapResponse;
 
@@ -304,124 +332,50 @@ export type MobileSyncChange = SyncChange;
 /** @deprecated Use SyncChangesResponse; kept for mobile source compatibility. */
 export type MobileSyncChangesPage = SyncChangesResponse;
 
-export class ApiRequestError extends Error {
-  status: number;
-  code?: string;
-  details?: unknown;
-  responseDiagnostics?: ApiResponseDiagnostics;
-
-  constructor(
-    message: string,
-    status: number,
-    code?: string,
-    details?: unknown,
-    responseDiagnostics?: ApiResponseDiagnostics,
-  ) {
-    super(message);
-    this.name = "ApiRequestError";
-    this.status = status;
-    this.code = code;
-    this.details = details;
-    this.responseDiagnostics = responseDiagnostics;
-  }
-}
-
-export type ApiResponseDiagnostics = {
-  cloudflareMitigated: boolean;
-  isEdgeEverApiError: boolean;
-  rayId?: string;
+/** The second-step challenge carried by a 401 `mfa_required` login error. */
+export const getMfaChallenge = (error: unknown): MfaChallenge | null => {
+  if (!(error instanceof ApiRequestError) || error.status !== 401 || error.code !== "mfa_required") return null;
+  const details = error.details as Partial<MfaChallenge> | undefined;
+  if (!details || typeof details.challengeToken !== "string" || !details.challengeToken) return null;
+  return {
+    challengeToken: details.challengeToken,
+    expiresAt: typeof details.expiresAt === "string" ? details.expiresAt : "",
+    methods: Array.isArray(details.methods) ? details.methods : ["totp", "recovery_code"],
+  };
 };
+
+/** A recovery-code session hit a business route before rebinding TOTP. */
+export const isMfaRebindRequiredError = (error: unknown) =>
+  error instanceof ApiRequestError && error.status === 403 && error.code === "mfa_rebind_required";
 
 export type { SyncBootstrapResponse, SyncChangesResponse };
 
 export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
-  const getFetch = () => options.fetch ?? globalThis.fetch;
-  const corsCapability = new Map<string, boolean>();
-  const providerFetch = () => options.providerFetch ?? getFetch();
-  const getBaseUrl = () => normalizeBaseUrl(
-    typeof options.baseUrl === "function" ? options.baseUrl() : options.baseUrl,
-  );
-  const getToken = () => {
-    const token = typeof options.token === "function" ? options.token() : options.token;
-    return token || undefined;
-  };
-
-  const send = async (
-    path: string,
-    init?: RequestInit,
-    requestOptions?: { attachToken?: boolean; setJsonContentType?: boolean },
-  ) => {
-    const token = getToken();
-    const context: EdgeEverClientRequestContext = { path, ...(token ? { token } : {}) };
-    await options.beforeRequest?.(context);
-
-    const headers = new Headers(init?.headers);
-    const attachToken = requestOptions?.attachToken
-      ?? options.shouldAttachToken?.(path)
-      ?? true;
-
-    if (token && attachToken && !headers.has("Authorization")) {
-      headers.set("Authorization", `Bearer ${token}`);
-    }
-
-    if (
-      requestOptions?.setJsonContentType !== false
-      && !(init?.body instanceof FormData)
-      && !headers.has("Content-Type")
-    ) {
-      headers.set("Content-Type", "application/json");
-    }
-
-    const requestUrl = isAbsoluteHttpUrl(path) ? path : `${getBaseUrl()}${path}`;
-    const response = await getFetch()(requestUrl, {
-      credentials: "include",
-      ...init,
-      headers,
+  const transport = createRequestTransport(options);
+  const { getFetch, send, request, throwRequestError } = transport;
+  const resources = createResourceTransfer(transport);
+  const backupRestore = createBackupRestoreEndpoints(transport, resources);
+  // models.dev allows any origin, so it is read directly, never through the model relay (#652).
+  const modelCatalogFetch = () => options.modelCatalogFetch === null ? undefined : options.modelCatalogFetch ?? globalThis.fetch;
+  const providerFetch = (): typeof fetch => async (url, init) => {
+    const directFetch = options.providerFetch ?? getFetch();
+    if (!options.allowAiServerFallback) return directFetch(url, { ...init, credentials: "omit", redirect: "error" });
+    const { fetchAiWithServerFallback } = await import("./ai-provider-relay");
+    return fetchAiWithServerFallback(url, init, directFetch, async target => {
+      const { response } = await send("/api/v1/ai/provider-relay", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "x-edgeever-ai-target": target.url,
+          "x-edgeever-ai-method": target.method,
+          "x-edgeever-ai-headers": JSON.stringify(Object.fromEntries(target.headers)),
+        },
+        body: target.method === "GET" ? undefined : await target.arrayBuffer(),
+        signal: target.signal,
+      });
+      return response;
     });
-
-    return { context, response };
   };
-
-  const throwRequestError = async (
-    context: EdgeEverClientRequestContext,
-    response: Response,
-    fallbackMessage = "Request failed",
-  ): Promise<never> => {
-    const body = await response.json().catch(() => null);
-    const rayId = response.headers.get("cf-ray")?.trim();
-    const error =
-      body && typeof body === "object" && "error" in body
-        ? (body as { error?: { code?: string; message?: string; details?: unknown } }).error
-        : undefined;
-    const responseDiagnostics: ApiResponseDiagnostics = {
-      cloudflareMitigated: response.headers.get("cf-mitigated") === "challenge",
-      isEdgeEverApiError: Boolean(error && typeof error === "object"),
-      ...(rayId ? { rayId } : {}),
-    };
-
-    if (response.status === 401) {
-      void options.onUnauthorized?.(context);
-    }
-
-    throw new ApiRequestError(
-      error?.message || response.statusText || fallbackMessage,
-      response.status,
-      error?.code,
-      error?.details,
-      responseDiagnostics,
-    );
-  };
-
-  const request = async <T>(path: string, init?: RequestInit): Promise<T> => {
-    const { context, response } = await send(path, init);
-
-    if (!response.ok) {
-      await throwRequestError(context, response);
-    }
-
-    return response.json() as Promise<T>;
-  };
-
   const requestPluginPublic = async (input: PluginPublicFetchRequest, signal?: AbortSignal): Promise<PluginPublicFetchResponse> => {
     const { context, response } = await send("/api/v1/plugins/network/fetch", {
       method: "POST",
@@ -446,187 +400,10 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
     };
   };
 
-  const requestResourceResponse = async (path: string, init?: RequestInit) => {
-    const isAbsolute = isAbsoluteHttpUrl(path);
-    const { context, response } = await send(path, init, {
-      attachToken: !isAbsolute,
-      setJsonContentType: false,
-    });
-    if (!response.ok) await throwRequestError(context, response, "Resource download failed");
-    return response;
-  };
-
-  const requestBlob = async (path: string) => (await requestResourceResponse(path)).blob();
-
   const requestArrayBuffer = async (path: string) => {
     const { context, response } = await send(path, undefined, { setJsonContentType: false });
     if (!response.ok) await throwRequestError(context, response, "Binary download failed");
     return response.arrayBuffer();
-  };
-
-  const uploadMemoResourceParts = async (memoId: string, source: MultipartResourceUploadSource) => {
-    const filename = source.filename.trim() || "attachment";
-    const mimeType = source.mimeType || "application/octet-stream";
-    const { upload } = await request<ResourceUploadResponse>(
-      `/api/v1/memos/${encodeURIComponent(memoId)}/resource-uploads`,
-      {
-        method: "POST",
-        body: JSON.stringify({ filename, mimeType, byteSize: source.byteSize }),
-      },
-    );
-
-    try {
-      for (let partNumber = 1; partNumber <= upload.partCount; partNumber += 1) {
-        const start = (partNumber - 1) * upload.partSize;
-        const chunk = await source.readPart(start, Math.min(start + upload.partSize, source.byteSize));
-        let attempt = 0;
-        while (true) {
-          try {
-            await request<{ part: { partNumber: number; byteSize: number } }>(
-              `/api/v1/resource-uploads/${encodeURIComponent(upload.id)}/parts/${partNumber}`,
-              {
-                method: "PUT",
-                headers: { "Content-Type": "application/octet-stream" },
-                body: chunk,
-              },
-            );
-            break;
-          } catch (error) {
-            attempt += 1;
-            const retryable = !(error instanceof ApiRequestError)
-              || error.status === 408
-              || error.status === 429
-              || error.status >= 500;
-            if (!retryable || attempt >= 3) throw error;
-            await new Promise((resolve) => setTimeout(resolve, attempt * 250));
-          }
-        }
-      }
-      return await request<ResourceResponse>(
-        `/api/v1/resource-uploads/${encodeURIComponent(upload.id)}/complete`,
-        { method: "POST", body: JSON.stringify({}) },
-      );
-    } catch (error) {
-      await request<{ ok: true }>(`/api/v1/resource-uploads/${encodeURIComponent(upload.id)}`, {
-        method: "DELETE",
-      }).catch(() => undefined);
-      throw error;
-    }
-  };
-
-  const uploadMemoResourceMultipart = (memoId: string, file: Blob) =>
-    uploadMemoResourceParts(memoId, {
-      filename: "name" in file && typeof file.name === "string" && file.name.trim()
-        ? file.name
-        : "attachment",
-      mimeType: file.type || "application/octet-stream",
-      byteSize: file.size,
-      readPart: async (start, end) => file.slice(start, end),
-    });
-
-  const createResourceMultipartSink = (upload: ResourceUploadResponse["upload"]) => {
-    let partNumber = 1;
-    let bufferedBytes = 0;
-    let receivedBytes = 0;
-    let chunks: ArrayBuffer[] = [];
-    let closed = false;
-
-    const abort = async () => {
-      if (closed) return;
-      closed = true;
-      chunks = [];
-      bufferedBytes = 0;
-      await request<{ ok: true }>(`/api/v1/resource-uploads/${encodeURIComponent(upload.id)}`, {
-        method: "DELETE",
-      }).catch(() => undefined);
-    };
-
-    const sendPart = async () => {
-      if (bufferedBytes === 0) return;
-      const body = new Blob(chunks, { type: "application/octet-stream" });
-      const currentPart = partNumber;
-      chunks = [];
-      bufferedBytes = 0;
-      let attempt = 0;
-      while (true) {
-        try {
-          await request<{ part: { partNumber: number; byteSize: number } }>(
-            `/api/v1/resource-uploads/${encodeURIComponent(upload.id)}/parts/${currentPart}`,
-            {
-              method: "PUT",
-              headers: { "Content-Type": "application/octet-stream" },
-              body,
-            },
-          );
-          partNumber += 1;
-          return;
-        } catch (error) {
-          attempt += 1;
-          const retryable = !(error instanceof ApiRequestError)
-            || error.status === 408
-            || error.status === 429
-            || error.status >= 500;
-          if (!retryable || attempt >= 3) throw error;
-          await new Promise((resolve) => setTimeout(resolve, attempt * 250));
-        }
-      }
-    };
-
-    return {
-      write: async (chunk: Uint8Array) => {
-        if (closed) throw new Error("Resource restore upload is closed");
-        let offset = 0;
-        while (offset < chunk.byteLength) {
-          const available = upload.partSize - bufferedBytes;
-          const length = Math.min(available, chunk.byteLength - offset);
-          const copy = new Uint8Array(length);
-          copy.set(chunk.subarray(offset, offset + length));
-          chunks.push(copy.buffer);
-          bufferedBytes += length;
-          receivedBytes += length;
-          offset += length;
-          if (bufferedBytes === upload.partSize) await sendPart();
-        }
-      },
-      close: async () => {
-        if (closed) throw new Error("Resource restore upload is closed");
-        if (receivedBytes !== upload.byteSize) {
-          await abort();
-          throw new Error(`Resource restore size mismatch: expected ${upload.byteSize}, received ${receivedBytes}`);
-        }
-        try {
-          await sendPart();
-          const result = await request<ResourceResponse>(
-            `/api/v1/resource-uploads/${encodeURIComponent(upload.id)}/complete`,
-            { method: "POST", body: JSON.stringify({}) },
-          );
-          closed = true;
-          return result;
-        } catch (error) {
-          await abort();
-          throw error;
-        }
-      },
-      abort,
-    };
-  };
-
-  const createJsonResourceRestoreSink = async (
-    resourceId: string,
-    metadata: JsonBackupMemo["resources"][number],
-  ) => {
-    const { upload } = await request<ResourceUploadResponse>(
-      `/api/v1/restores/json/resources/${encodeURIComponent(resourceId)}/uploads`,
-      { method: "POST", body: JSON.stringify(metadata) },
-    );
-    return createResourceMultipartSink(upload);
-  };
-
-  const consumeCompanionStream = async (path: string, body: string, signal: AbortSignal | undefined, onEvent: (event: CompanionEvent) => void) => {
-    const { context, response } = await send(path, { method: "POST", body, signal });
-    if (!response.ok) await throwRequestError(context, response);
-    if (!response.body) throw new ApiRequestError("Stream unavailable", 502, "companion_failed");
-    await consumeEventStream(response.body, onEvent);
   };
 
   const runPreparedCompanion = async (
@@ -654,125 +431,52 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
     });
   };
 
+  const directAiUnavailable = () => new ApiRequestError(
+    "This instance does not support direct AI preparation. Update the instance before using AI.",
+    409,
+    "ai_direct_unavailable",
+  );
+
   const runCompanionDirect = async (
     preparePath: string,
     payload: unknown,
     streamOptions: { signal?: AbortSignal; onEvent: (event: CompanionEvent) => void },
-    proxy: () => Promise<void>,
-    proxyExisting: (turnId: string) => Promise<void>,
   ) => {
-    const prepare = async () => {
-      const { context, response } = await send(preparePath, {
-        method: "POST", body: JSON.stringify(payload), signal: streamOptions.signal,
-      });
-      if (response.ok) {
-        const { parsePreparedCompanion } = await import("./companion-direct-stream");
-        const prepared = parsePreparedCompanion(await response.json());
-        if (!prepared) throw new ApiRequestError("The companion prepare response is invalid", 502, "companion_failed");
-        return prepared;
-      }
-      if (response.status !== 404) await throwRequestError(context, response);
-      return null;
-    };
-
-    if (options.directAiGeneration) {
-      const prepared = await prepare();
-      if (prepared) {
-        await runPreparedCompanion(prepared, streamOptions);
-        return;
-      }
-      await proxy();
-      return;
-    }
-
-    if (options.tryDirectAiGeneration) {
-      const { context, response } = await send("/api/v1/ai/direct-target", { signal: streamOptions.signal });
-      if (response.ok) {
-        const target = parseAiDirectTarget(await response.json());
-        const cacheKey = target ? aiDirectTargetKey(target) : "";
-        let allowed = cacheKey ? corsCapability.get(cacheKey) : false;
-        if (target && allowed === undefined) {
-          allowed = await probeAiProviderCors(target, providerFetch(), streamOptions.signal);
-          corsCapability.set(cacheKey, allowed);
-        }
-        if (target && allowed) {
-          try {
-            const prepared = await prepare();
-            if (prepared) {
-              try {
-                await runPreparedCompanion(prepared, streamOptions);
-                return;
-              } catch (error) {
-                if (!isAiCorsFailure(error)) throw error;
-                corsCapability.set(cacheKey, false);
-                await proxyExisting(prepared.turn.id);
-                return;
-              }
-            }
-          } catch (error) {
-            if (!isAiCorsFailure(error)) throw error;
-            if (cacheKey) corsCapability.set(cacheKey, false);
-          }
-        }
-      } else if (response.status !== 404 && response.status !== 409) {
-        await throwRequestError(context, response);
-      }
-    }
-
-    await proxy();
+    throwIfAborted(streamOptions.signal);
+    const { context, response } = await send(preparePath, {
+      method: "POST", body: JSON.stringify(payload), signal: streamOptions.signal,
+    });
+    if (response.status === 404 || response.status === 410) throw directAiUnavailable();
+    if (!response.ok) await throwRequestError(context, response);
+    const { parsePreparedCompanion } = await import("./companion-direct-stream");
+    const prepared = parsePreparedCompanion(await response.json());
+    if (!prepared) throw new ApiRequestError("The companion prepare response is invalid", 502, "companion_failed");
+    await runPreparedCompanion(prepared, streamOptions);
   };
 
-  const runDirectOrProxy = async <T, P>(args: {
+  const runDirectAi = async <T, P>(args: {
     signal?: AbortSignal;
     prepare: () => Promise<P | null>;
     run: (prepared: P) => Promise<T>;
-    proxy: () => Promise<T>;
-    recover?: (prepared: P) => Promise<T>;
   }): Promise<T> => {
-    const attemptPrepare = async () => {
-      if (options.directAiGeneration) return args.prepare();
-      if (!options.tryDirectAiGeneration) return null;
-      const { context, response } = await send("/api/v1/ai/direct-target", { signal: args.signal });
-      if (!response.ok) {
-        if (response.status !== 404 && response.status !== 409) await throwRequestError(context, response);
-        return null;
-      }
-      const target = parseAiDirectTarget(await response.json());
-      const cacheKey = target ? aiDirectTargetKey(target) : "";
-      let allowed = cacheKey ? corsCapability.get(cacheKey) : false;
-      if (target && allowed === undefined) {
-        allowed = await probeAiProviderCors(target, providerFetch(), args.signal);
-        corsCapability.set(cacheKey, allowed);
-      }
-      if (!target || !allowed) return null;
-      try {
-        return await args.prepare();
-      } catch (error) {
-        if (!isAiCorsFailure(error)) throw error;
-        if (cacheKey) corsCapability.set(cacheKey, false);
-        return null;
-      }
-    };
-    const prepared = await attemptPrepare();
-    if (prepared == null) return args.proxy();
-    try {
-      return await args.run(prepared);
-    } catch (error) {
-      if (!isAiCorsFailure(error)) throw error;
-      return args.recover ? args.recover(prepared) : args.proxy();
-    }
+    throwIfAborted(args.signal);
+    const prepared = await args.prepare();
+    if (prepared == null) throw directAiUnavailable();
+    throwIfAborted(args.signal);
+    return args.run(prepared);
   };
 
   const pluginCapabilities = createPluginCapabilities(request, requestPluginPublic);
 
   return {
+    fetchAiProvider: providerFetch(),
     getInstanceHealth: () => request<InstanceHealth>("/api/health"),
     ...pluginCapabilities,
     pluginAi: {
       status: pluginCapabilities.pluginAi.status,
       generate: async (input: PluginAiGenerateRequest & { signal?: AbortSignal }) => {
         const { signal, ...payload } = input;
-        return runDirectOrProxy({
+        return runDirectAi({
           signal,
           prepare: async () => {
             const { context, response } = await send("/api/v1/plugins/ai/generate/prepare", {
@@ -791,17 +495,64 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
             const { generateDirectAiText } = await import("./ai-direct-generate");
             return { text: await generateDirectAiText(prepared, { fetch: providerFetch(), signal }) };
           },
-          proxy: () => pluginCapabilities.pluginAi.generate(input),
         });
       },
     },
 
     getInstanceRelease: () => request<InstanceRelease>("/api/release"),
 
-    getSession: () => request<AuthSession>("/api/v1/auth/session"),
+    getSession: (options?: { signal?: AbortSignal }) => request<AuthSession>("/api/v1/auth/session", options),
+
+    getPublicNotebookShare: (token: string) =>
+      request<{ share: PublicNotebookShare }>(`/api/public/notebook-shares/${encodeURIComponent(token)}`),
+    resolveNotebookSite: (slug: string) => request<{ token: string }>(`/api/public/notebook-sites/${encodeURIComponent(slug)}/resolve`),
+    searchPublicNotebook: (token: string, input: { q?: string; tag?: string; cursor?: string | null }) => {
+      const params = new URLSearchParams();
+      if (input.q) params.set("q", input.q);
+      if (input.tag) params.set("tag", input.tag);
+      if (input.cursor) params.set("cursor", input.cursor);
+      return request<NotebookSiteSearchResult>(`/api/public/notebook-shares/${encodeURIComponent(token)}/search?${params}`);
+    },
+    previewPublicNotebookMemo: (token: string, memoId: string) => request<{ memo: NotebookSiteMemoPreview }>(`/api/public/notebook-shares/${encodeURIComponent(token)}/memos/${encodeURIComponent(memoId)}/preview`),
+    updateNotebookSite: (id: string, input: NotebookSiteUpdate) => request<{ share: NotebookShare }>(`/api/v1/notebooks/${encodeURIComponent(id)}/share/site`, { method: "PATCH", body: JSON.stringify(input) }),
+    getMemoNotebookSites: (memoId: string) => request<{ sites: MemoNotebookSite[] }>(`/api/v1/memos/${encodeURIComponent(memoId)}/notebook-sites`),
+    listNotebookSiteMemos: (id: string, input: { q?: string; visibility?: "all" | "public" | "excluded"; cursor?: string | null; limit?: number }) => {
+      const params = new URLSearchParams();
+      if (input.q) params.set("q", input.q);
+      if (input.visibility) params.set("visibility", input.visibility);
+      if (input.cursor) params.set("cursor", input.cursor);
+      if (input.limit !== undefined) params.set("limit", String(input.limit));
+      return request<NotebookSiteContents>(`/api/v1/notebooks/${encodeURIComponent(id)}/share/memos?${params}`);
+    },
+    listNotebookSiteExclusions: (id: string, cursor?: string | null) => request<NotebookSiteExclusions>(`/api/v1/notebooks/${encodeURIComponent(id)}/share/excluded-memos${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`),
+    setNotebookSiteExclusion: (id: string, memoId: string, excluded: boolean) => request<{ memoId: string; excluded: boolean }>(`/api/v1/notebooks/${encodeURIComponent(id)}/share/memos/${encodeURIComponent(memoId)}`, { method: "PATCH", body: JSON.stringify({ excluded }) }),
+    getPublicNotebookMemo: (token: string, memoId: string) =>
+      request<{ share: PublicMemoShare; memoUrls: Record<string, string> }>(`/api/public/notebook-shares/${encodeURIComponent(token)}/memos/${encodeURIComponent(memoId)}`),
+    unlockPublicNotebookShare: (token: string, password: string) =>
+      request<{ ok: true }>(`/api/public/notebook-shares/${encodeURIComponent(token)}/unlock`, { method: "POST", body: JSON.stringify({ password }) }),
+    updateNotebookShare: (id: string, input: { passwordProtected: boolean }) =>
+      request<{ share: NotebookShare }>(`/api/v1/notebooks/${encodeURIComponent(id)}/share`, { method: "PATCH", body: JSON.stringify(input) }),
+    listNotebookShares: () => request<{ shares: NotebookShare[] }>("/api/v1/notebook-shares"),
+    getNotebookShare: (id: string) => request<{ share: NotebookShare | null }>(`/api/v1/notebooks/${encodeURIComponent(id)}/share`),
+    createNotebookShare: (id: string) => request<{ share: NotebookShare }>(`/api/v1/notebooks/${encodeURIComponent(id)}/share`, { method: "POST" }),
+    revokeNotebookShare: (id: string) => request<{ ok: true }>(`/api/v1/notebooks/${encodeURIComponent(id)}/share`, { method: "DELETE" }),
 
     getPublicMemoShare: (token: string) =>
       request<PublicMemoShareResponse>(`/api/public/shares/${encodeURIComponent(token)}`),
+
+    updatePublishedNoteBodyFont: (bodyFont: PublicMemoShare["bodyFont"]) =>
+      request<{ bodyFont: PublicMemoShare["bodyFont"] }>("/api/v1/me/note-body-font", {
+        method: "PUT",
+        body: JSON.stringify({ bodyFont }),
+      }),
+
+    getNoteProse: () => request<AccountNoteProse>("/api/v1/me/note-prose"),
+
+    updateNoteProse: (patch: NoteProsePatch) =>
+      request<AccountNoteProse>("/api/v1/me/note-prose", {
+        method: "PUT",
+        body: JSON.stringify(patch),
+      }),
 
     unlockPublicMemoShare: (token: string, password: string) =>
       request<{ ok: true }>(`/api/public/shares/${encodeURIComponent(token)}/unlock`, {
@@ -813,10 +564,10 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
       request<ListLoginDeviceSessionsResponse>("/api/v1/auth/sessions"),
 
     revokeLoginDeviceSession: (sessionId: string) =>
-      request<{ ok: true }>(`/api/v1/auth/sessions/${sessionId}`, { method: "DELETE" }),
+      request<{ ok: true }>(`/api/v1/auth/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" }),
 
     updateLoginDeviceSession: (sessionId: string, payload: { label: string | null }) =>
-      request<{ ok: true }>(`/api/v1/auth/sessions/${sessionId}`, {
+      request<{ ok: true }>(`/api/v1/auth/sessions/${encodeURIComponent(sessionId)}`, {
         method: "PATCH",
         body: JSON.stringify(payload),
       }),
@@ -826,6 +577,55 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
 
     login: (payload: LoginInput) =>
       request<AuthSession>("/api/v1/auth/login", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+
+    /** Second login step after `login` rejected with `getMfaChallenge(error)`. */
+    completeMfaLogin: (payload: LoginMfaInput) =>
+      request<AuthSession>("/api/v1/auth/login/mfa", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+
+    getTotpStatus: () => request<TotpStatus>("/api/v1/auth/totp"),
+
+    /** Starts enabling (password) or rebinding (password + code; none when restricted). */
+    startTotpSetup: (payload: TotpReauthInput) =>
+      request<TotpSetupResponse>("/api/v1/auth/totp/setup", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+
+    /** Step 2: the code for the setup this client was shown (`setupId` from `startTotpSetup`). */
+    verifyTotpSetup: (payload: TotpSetupVerifyInput) =>
+      request<TotpRecoveryCodesResponse>("/api/v1/auth/totp/setup/verify", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+
+    /** Last step: activates exactly the batch the user saved (`batchId` from `verifyTotpSetup`). */
+    confirmTotpSetup: (payload: TotpBatchConfirmInput) =>
+      request<TotpConfirmResponse>("/api/v1/auth/totp/setup/confirm", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+
+    regenerateRecoveryCodes: (payload: TotpReauthInput) =>
+      request<TotpRecoveryCodesResponse>("/api/v1/auth/totp/recovery-codes", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+
+    /** Activates exactly the batch from `regenerateRecoveryCodes`; a replaced batch answers 409. */
+    confirmRecoveryCodes: (payload: TotpBatchConfirmInput) =>
+      request<{ ok: true }>("/api/v1/auth/totp/recovery-codes/confirm", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+
+    disableTotp: (payload: TotpReauthInput) =>
+      request<{ ok: true }>("/api/v1/auth/totp/disable", {
         method: "POST",
         body: JSON.stringify(payload),
       }),
@@ -874,6 +674,56 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
       return request<AiSettings>(`/api/v1/ai/settings${search}`);
     },
 
+    getAiTranscriptionSettings: () =>
+      request<AiTranscriptionSettings>("/api/v1/ai/transcription-settings"),
+
+    createAiTranscriptionProvider: (payload: AiTranscriptionProviderCreatePayload) =>
+      request<AiTranscriptionSettings>("/api/v1/ai/transcription-providers", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+
+    updateAiTranscriptionProvider: (providerId: string, payload: AiTranscriptionProviderUpdatePayload) =>
+      request<AiTranscriptionSettings>(`/api/v1/ai/transcription-providers/${encodeURIComponent(providerId)}`, {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      }),
+
+    deleteAiTranscriptionProvider: (providerId: string) =>
+      request<AiTranscriptionSettings>(`/api/v1/ai/transcription-providers/${encodeURIComponent(providerId)}`, {
+        method: "DELETE",
+      }),
+
+    addAiTranscriptionModel: (providerId: string, payload: { modelId: string; displayName?: string }) =>
+      request<AiTranscriptionSettings>(`/api/v1/ai/transcription-providers/${encodeURIComponent(providerId)}/models`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+
+    deleteAiTranscriptionModel: (providerId: string, modelConfigId: string) =>
+      request<AiTranscriptionSettings>(
+        `/api/v1/ai/transcription-providers/${encodeURIComponent(providerId)}/models/${encodeURIComponent(modelConfigId)}`,
+        { method: "DELETE" },
+      ),
+
+    updateDefaultAiTranscriptionModel: (modelConfigId: string | null) =>
+      request<AiTranscriptionSettings>("/api/v1/ai/transcription-default-model", {
+        method: "PUT",
+        body: JSON.stringify({ modelConfigId }),
+      }),
+
+    prepareNoteResourceTranscription: (memoId: string, resourceId: string, signal?: AbortSignal) =>
+      request<{ baseUrl: string; modelId: string; apiKey: string; resourceId: string; filename: string }>(
+        `/api/v1/memos/${encodeURIComponent(memoId)}/resources/${encodeURIComponent(resourceId)}/transcription-target`,
+        { method: "POST", signal },
+      ),
+
+    getAiTranscriptionDirectCredential: (providerId: string, signal?: AbortSignal) =>
+      request<{ apiKey: string }>(
+        `/api/v1/ai/transcription-providers/${encodeURIComponent(providerId)}/direct-credential`,
+        { method: "POST", signal },
+      ),
+
     createAiProvider: (payload: AiProviderCreatePayload) =>
       request<AiSettings>("/api/v1/ai/providers", {
         method: "POST",
@@ -891,26 +741,28 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
         method: "DELETE",
       }),
 
-    testAiProvider: (providerConfigId: string, payload: {
-      modelId: string;
-      provider?: AiProvider;
-      baseUrl?: string;
-      apiKey?: string;
-    }) =>
-      request<{ ok: true; response: string }>(`/api/v1/ai/providers/${encodeURIComponent(providerConfigId)}/test`, {
-        method: "POST",
-        body: JSON.stringify(payload),
-      }),
-
-    discoverAiProviderModels: (providerConfigId: string) =>
-      request<{ models: AiDiscoveredModel[] }>(`/api/v1/ai/providers/${encodeURIComponent(providerConfigId)}/discover-models`, {
-        method: "POST",
-        body: JSON.stringify({}),
-      }),
+    testAiProvider: async (providerConfigId: string, payload: { modelId: string; provider?: AiProvider; baseUrl?: string; apiKey?: string }) => {
+      const prepared = await request<import("@edgeever/shared").AiPreparedTextGeneration>(`/api/v1/ai/providers/${encodeURIComponent(providerConfigId)}/direct-credential`, { method: "POST", body: JSON.stringify(payload) });
+      const { generateDirectAiText } = await import("./ai-direct-generate");
+      const text = await generateDirectAiText({ ...prepared, system: "Follow the user instruction exactly.", prompt: "Reply with only: OK", maxOutputTokens: 16 }, { fetch: providerFetch(), signal: AbortSignal.timeout(20_000) });
+      return { ok: true, response: text.trim() };
+    },
+    discoverAiProviderModels: async (providerConfigId: string) => {
+      const prepared = await request<{ provider: AiProvider; baseUrl: string; apiKey: string }>(`/api/v1/ai/providers/${encodeURIComponent(providerConfigId)}/direct-credential`, { method: "POST", body: "{}" });
+      const { discoverAiModels } = await import("./ai-provider-direct");
+      return { models: await discoverAiModels(prepared, providerFetch()) };
+    },
 
     addAiModel: (providerConfigId: string, payload: { modelId: string; displayName?: string }) =>
       request<AiSettings>(`/api/v1/ai/providers/${encodeURIComponent(providerConfigId)}/models`, {
         method: "POST",
+        body: JSON.stringify(payload),
+      }),
+
+    /** Omitted fields keep their value; `null` restores the default budget. */
+    updateAiModel: (providerConfigId: string, modelConfigId: string, payload: AiModelConfigUpdateInput) =>
+      request<AiSettings>(`/api/v1/ai/providers/${encodeURIComponent(providerConfigId)}/models/${encodeURIComponent(modelConfigId)}`, {
+        method: "PATCH",
         body: JSON.stringify(payload),
       }),
 
@@ -923,12 +775,6 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
       request<AiSettings>("/api/v1/ai/default-model", {
         method: "PUT",
         body: JSON.stringify({ modelConfigId }),
-      }),
-
-    updateAiTagSuggestionPrompt: (payload: AiTagSuggestionPromptUpdateInput, locale?: string) =>
-      request<AiSettings>(`/api/v1/ai/tag-suggestion-prompt${locale ? `?locale=${encodeURIComponent(locale)}` : ""}`, {
-        method: "PUT",
-        body: JSON.stringify(payload),
       }),
 
     listAiPrompts: (locale?: string) => {
@@ -965,7 +811,7 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
     },
 
     suggestAiTags: (payload: AiTagSuggestionsRequestInput, signal?: AbortSignal) =>
-      runDirectOrProxy({
+      runDirectAi({
         signal,
         prepare: async () => {
           const { context, response } = await send("/api/v1/ai/tag-suggestions/prepare", {
@@ -985,9 +831,6 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
           const text = await generateDirectAiText(prepared, { fetch: providerFetch(), signal });
           return { suggestions: suggestionsFromDirectText(text, prepared) };
         },
-        proxy: () => request<AiTagSuggestionsResponse>("/api/v1/ai/tag-suggestions", {
-          method: "POST", body: JSON.stringify(payload), signal,
-        }),
       }),
 
     listCompanionMemories: () => request<{ memories: CompanionMemory[] }>("/api/v1/companion/memories"),
@@ -995,7 +838,7 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
     saveCompanionDiscoverySettings: (input: CompanionDiscoverySettingsInput) => request<{ settings: CompanionDiscoverySettings }>("/api/v1/companion/discovery/settings", { method: "PUT", body: JSON.stringify(input) }),
     listCompanionDiscoveries: () => request<{ items: CompanionDiscoveryItem[] }>("/api/v1/companion/discovery"),
     checkCompanionDiscoveries: (locale: string, signal?: AbortSignal) =>
-      runDirectOrProxy({
+      runDirectAi({
         signal,
         prepare: async () => {
           const { context, response } = await send(
@@ -1019,15 +862,6 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
             method: "POST", body: JSON.stringify({ turnId: prepared.turnId, output }), signal,
           });
         },
-        proxy: () => request<{ items: CompanionDiscoveryItem[] }>(
-          `/api/v1/companion/discovery/check?locale=${encodeURIComponent(locale)}`,
-          { method: "POST", body: "{}", signal },
-        ),
-        recover: (prepared) => prepared.quiet
-          ? Promise.resolve({ items: prepared.items })
-          : request<{ items: CompanionDiscoveryItem[] }>("/api/v1/companion/discovery/check/proxy", {
-            method: "POST", body: JSON.stringify({ turnId: prepared.turnId }), signal,
-          }),
       }),
     acknowledgeCompanionDiscovery: (id: string, dismiss = false) => request<{ ok: true }>(`/api/v1/companion/discovery/${encodeURIComponent(id)}/${dismiss ? "dismiss" : "seen"}`, { method: "POST", body: "{}" }),
     rememberCompanionDiscoveryFeedback: (id: string) => request<{ ok: true }>(`/api/v1/companion/discovery/${encodeURIComponent(id)}/feedback`, { method: "POST", body: "{}" }),
@@ -1045,119 +879,111 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
     getCompanionTurn: (id: string) => request<{ turn: CompanionTurn }>(`/api/v1/companion/turns/${encodeURIComponent(id)}`),
     cancelCompanionTurn: (id: string) => request<{ ok: true }>(`/api/v1/companion/turns/${encodeURIComponent(id)}/cancel`, { method: "POST", body: "{}" }),
     resumeCompanionTurn: async (id: string, payload: CompanionTurnResume = {}, options: { signal?: AbortSignal; onEvent: (event: CompanionEvent) => void }) => {
-      await runCompanionDirect(
-        `/api/v1/companion/turns/${encodeURIComponent(id)}/resume/prepare`,
-        payload,
-        options,
-        () => consumeCompanionStream(
-          `/api/v1/companion/turns/${encodeURIComponent(id)}/resume`,
-          JSON.stringify(payload),
-          options.signal,
-          options.onEvent,
-        ),
-        () => consumeCompanionStream(
-          `/api/v1/companion/turns/${encodeURIComponent(id)}/proxy`,
-          "{}",
-          options.signal,
-          options.onEvent,
-        ),
-      );
+      await runCompanionDirect(`/api/v1/companion/turns/${encodeURIComponent(id)}/resume/prepare`, payload, options);
     },
     clearCompanionHistory: () => request<{ ok: true }>("/api/v1/companion/history", { method: "DELETE" }),
+    uploadCompanionAttachment: (attachment: { filename: string; mediaType: string; base64Data: string }) =>
+      request<{ attachment: { id: string; filename: string; mediaType: string; byteLength: number; expiresAt: string } }>(
+        "/api/v1/companion/attachments",
+        { method: "POST", body: JSON.stringify(attachment) },
+      ),
     exportCompanion: () => request<{ version: 2; controls: { useMemory: boolean; learningEnabled: boolean }; exportedAt: string; memories: CompanionMemory[]; turns: CompanionTurn[]; actions: CompanionAction[] }>("/api/v1/companion/export"),
     importCompanionMemories: (memories: { content: string; kind?: "explicit" | "inferred" }[], controls?: { useMemory: boolean; learningEnabled: boolean }) => request<{ memories: CompanionMemory[] }>("/api/v1/companion/import-memories", {
       method: "POST", body: JSON.stringify({ version: 2, memories, controls }),
     }),
-    streamCompanion: async (payload: CompanionTurnInput, options: { signal?: AbortSignal; onEvent: (event: CompanionEvent) => void }) => {
-      await runCompanionDirect(
-        "/api/v1/companion/turns/prepare",
-        payload,
-        options,
-        () => consumeCompanionStream("/api/v1/companion/turns", JSON.stringify(payload), options.signal, options.onEvent),
-        (turnId) => consumeCompanionStream(
-          `/api/v1/companion/turns/${encodeURIComponent(turnId)}/proxy`,
-          "{}",
-          options.signal,
-          options.onEvent,
-        ),
+    streamCompanion: async (payload: CompanionTurnInput, streamOptions: { signal?: AbortSignal; onEvent: (event: CompanionEvent) => void }) => {
+      await runCompanionDirect("/api/v1/companion/turns/prepare", payload, streamOptions);
+    },
+
+    streamInfographicAgent: async (payload: InfographicAgentRequest, streamOptions: { signal?: AbortSignal; onEvent: (event: InfographicAgentEvent) => void }) => {
+      const prepared = await request<import("@edgeever/shared").AiPreparedTextGeneration>("/api/v1/ai/infographic-agent/prepare", {
+        method: "POST", body: JSON.stringify(payload), signal: streamOptions.signal,
+      });
+      const { runInfographicAgent } = await import("./infographic-direct");
+      const { createClientAiModel } = await import("./ai-model");
+      await runInfographicAgent({ input: payload, model: createClientAiModel({ ...prepared, fetch: providerFetch() }),
+        signal: streamOptions.signal ?? new AbortController().signal, onEvent: streamOptions.onEvent });
+    },
+
+    streamAiGeneration: async (payload: AiGenerateInput, streamOptions: { signal?: AbortSignal; onEvent: (event: AiStreamEvent) => void }) => {
+      throwIfAborted(streamOptions.signal);
+      const prepare = async (run: AiRunRequest = { segmentation: {} }) => {
+        const { context, response } = await send("/api/v1/ai/generate/prepare", {
+          // This client can send a request without an output limit when none is known, and can run
+          // a long task in parts or continue a cut-off result (#652).
+          method: "POST", body: JSON.stringify({ ...payload, ...run, allowUnboundedOutput: true }), signal: streamOptions.signal,
+        });
+        if (response.status === 404 || response.status === 410) throw directAiUnavailable();
+        if (!response.ok) await throwRequestError(context, response);
+        const parsed = parsePreparedAiGeneration(await response.json());
+        if (!parsed) throw new ApiRequestError("The AI prepare response is invalid", 502, "ai_generation_failed");
+        return parsed;
+      };
+      let prepared = await prepare();
+      // Reporting and detecting are separate: a fresh cache is not read again, but a limit learned
+      // from a provider error is still reported so a cached value that is too high gets corrected.
+      const target = prepared.capabilityTarget;
+      const report = (limits: AiModelCapabilityLimits) => target
+        ? request(`/api/v1/ai/providers/${encodeURIComponent(target.providerConfigId)}/models/${encodeURIComponent(target.modelConfigId)}/capabilities`, {
+          method: "PUT",
+          body: JSON.stringify({
+            provider: prepared.provider,
+            modelId: prepared.modelId,
+            baseUrl: prepared.baseUrl,
+            configVersion: target.configVersion,
+            ...limits,
+          }),
+        }).then(() => true, () => false)
+        : Promise.resolve(false);
+      if (target && prepared.detectCapabilities) {
+        // The instance has no fresh limits for this model: read them from the provider once,
+        // save them for every client, and prepare again so this request already uses them.
+        const { detectAiModelCapabilities } = await import("./ai-model-capabilities-direct");
+        const limits = await detectAiModelCapabilities(prepared, providerFetch(), streamOptions.signal, { catalogFetch: modelCatalogFetch() });
+        const hasLimits = Boolean(limits && (limits.maxOutputTokens || limits.maxInputTokens || limits.contextWindowTokens));
+        if (limits && await report(limits) && hasLimits) prepared = await prepare();
+      }
+      const { runAiLongGeneration } = await import("./ai-long-generation");
+      await runAiLongGeneration({
+        first: prepared,
+        prepare,
+        signal: streamOptions.signal,
+        onEvent: streamOptions.onEvent,
+        stream: (next, onEvent) => streamDirectAiGeneration(next, payload.attachments, {
+          fetch: providerFetch(),
+          signal: streamOptions.signal,
+          // The run reports one start for all of its requests.
+          onEvent: (event) => { if (event.type !== "start") onEvent(event); },
+          onOutputLimit: async (maxOutputTokens) => {
+            if (!target) return;
+            await report({ maxOutputTokens, maxInputTokens: null, contextWindowTokens: null, source: "provider-error" });
+          },
+        }),
+      });
+    },
+
+    /** Read a saved model's limits from its provider and store them on the instance (#652). */
+    detectAiModelCapabilities: async (providerConfigId: string, modelConfigId: string, modelId: string, signal?: AbortSignal) => {
+      const credential = await request<{ provider: AiProvider; baseUrl: string; apiKey: string; configVersion: string }>(
+        `/api/v1/ai/providers/${encodeURIComponent(providerConfigId)}/direct-credential`,
+        { method: "POST", body: JSON.stringify({ modelId }), signal },
+      );
+      const { detectAiModelCapabilities } = await import("./ai-model-capabilities-direct");
+      const limits = await detectAiModelCapabilities({ ...credential, modelId }, providerFetch(), signal, { catalogFetch: modelCatalogFetch() });
+      if (!limits) return null;
+      return request<{ detectedCapabilities: AiModelCapabilities | null }>(
+        `/api/v1/ai/providers/${encodeURIComponent(providerConfigId)}/models/${encodeURIComponent(modelConfigId)}/capabilities`,
+        {
+          method: "PUT",
+          body: JSON.stringify({ provider: credential.provider, modelId, baseUrl: credential.baseUrl, configVersion: credential.configVersion, ...limits }),
+          signal,
+        },
       );
     },
 
-    streamAiGeneration: async (
-      payload: AiGenerateInput,
-      streamOptions: { signal?: AbortSignal; onEvent: (event: AiStreamEvent) => void },
-    ) => {
-      const proxyGenerate = async () => {
-        const path = "/api/v1/ai/generate";
-        const { context, response } = await send(path, {
-          method: "POST",
-          body: JSON.stringify(payload),
-          signal: streamOptions.signal,
-        });
-        if (!response.ok) {
-          await throwRequestError(context, response);
-        }
-        if (!response.body) throw new ApiRequestError("Streaming response is unavailable", 502, "ai_stream_unavailable");
-        await consumeEventStream(response.body, streamOptions.onEvent);
-      };
-
-      const prepareAndDirect = async () => {
-        const { context, response } = await send("/api/v1/ai/generate/prepare", {
-          method: "POST",
-          body: JSON.stringify(payload),
-          signal: streamOptions.signal,
-        });
-        if (response.ok) {
-          const prepared = parsePreparedAiGeneration(await response.json());
-          if (!prepared) {
-            throw new ApiRequestError("The AI prepare response is invalid", 502, "ai_generation_failed");
-          }
-          await streamDirectAiGeneration(prepared, payload.attachments, {
-            fetch: providerFetch(),
-            signal: streamOptions.signal,
-            onEvent: streamOptions.onEvent,
-          });
-          return true;
-        }
-        if (response.status !== 404) await throwRequestError(context, response);
-        return false;
-      };
-
-      if (options.directAiGeneration) {
-        if (await prepareAndDirect()) return;
-        await proxyGenerate();
-        return;
-      }
-
-      if (options.tryDirectAiGeneration) {
-        const { context, response } = await send("/api/v1/ai/direct-target", {
-          signal: streamOptions.signal,
-        });
-        if (response.ok) {
-          const target = parseAiDirectTarget(await response.json());
-          const cacheKey = target ? aiDirectTargetKey(target) : "";
-          let allowed = cacheKey ? corsCapability.get(cacheKey) : false;
-          if (target && allowed === undefined) {
-            allowed = await probeAiProviderCors(target, providerFetch(), streamOptions.signal);
-            corsCapability.set(cacheKey, allowed);
-          }
-          if (target && allowed) {
-            try {
-              if (await prepareAndDirect()) return;
-            } catch (error) {
-              if (!isAiCorsFailure(error)) throw error;
-              corsCapability.set(cacheKey, false);
-            }
-          }
-        } else if (response.status !== 404 && response.status !== 409) {
-          await throwRequestError(context, response);
-        }
-      }
-
-      await proxyGenerate();
-    },
-
     listUsers: () => request<ListUsersResponse>("/api/v1/users"),
+
+    getInstanceStorageUsage: () => request<InstanceStorageUsageResponse>("/api/v1/instance/storage-usage"),
 
     createUser: (payload: { username: string; displayName?: string | null; password: string }) =>
       request<UserResponse>("/api/v1/users", {
@@ -1166,13 +992,14 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
       }),
 
     updateUser: (userId: string, payload: { displayName?: string | null; password?: string; isDisabled?: boolean }) =>
-      request<UserResponse>(`/api/v1/users/${userId}`, {
+      request<UserResponse>(`/api/v1/users/${encodeURIComponent(userId)}`, {
         method: "PATCH",
         body: JSON.stringify(payload),
       }),
 
-    logout: () =>
+    logout: (options?: { signal?: AbortSignal }) =>
       request<{ ok: true }>("/api/v1/auth/logout", {
+        signal: options?.signal,
         method: "POST",
         body: JSON.stringify({}),
       }),
@@ -1181,15 +1008,19 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
 
     syncBootstrap: (params?: { afterId?: string | null; limit?: number }) => {
       const search = new URLSearchParams();
-      if (params?.afterId) search.set("afterId", params.afterId);
+      if (params?.afterId) {
+        search.set("afterId", params.afterId);
+        search.set("includeMetadata", "0");
+      }
       if (params?.limit) search.set("limit", String(params.limit));
       const suffix = search.toString() ? `?${search.toString()}` : "";
       return request<SyncBootstrapResponse>(`/api/v1/sync/bootstrap${suffix}`);
     },
 
-    syncChanges: (params: { cursor: number; limit?: number }) => {
+    syncChanges: (params: { cursor: number; limit?: number; tableRecords?: boolean }) => {
       const search = new URLSearchParams({ cursor: String(params.cursor) });
       if (params.limit) search.set("limit", String(params.limit));
+      if (params.tableRecords) search.set("tableRecords", "1");
       return request<SyncChangesResponse>(`/api/v1/sync/changes?${search.toString()}`);
     },
 
@@ -1197,6 +1028,7 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
       const search = new URLSearchParams({ limit: String(limit) });
       if (afterId) {
         search.set("afterId", afterId);
+        search.set("includeMetadata", "0");
       }
       return request<MobileSyncBootstrapPage>(`/api/v1/sync/bootstrap?${search.toString()}`);
     },
@@ -1210,19 +1042,24 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
         body: JSON.stringify(payload),
       }),
 
-    updateNotebook: (notebookId: string, payload: { name?: string; parentId?: string | null; sortOrder?: number }) =>
-      request<NotebookResponse>(`/api/v1/notebooks/${notebookId}`, {
+    updateNotebook: (notebookId: string, payload: NotebookUpdateInput) =>
+      request<NotebookResponse>(`/api/v1/notebooks/${encodeURIComponent(notebookId)}`, {
         method: "PATCH",
         body: JSON.stringify(payload),
       }),
 
     deleteNotebook: (notebookId: string) =>
-      request<{ ok: true }>(`/api/v1/notebooks/${notebookId}`, {
+      request<{ ok: true }>(`/api/v1/notebooks/${encodeURIComponent(notebookId)}`, {
         method: "DELETE",
       }),
 
+    trashNotebook: (notebookId: string) =>
+      request<{ ok: true }>(`/api/v1/notebooks/${encodeURIComponent(notebookId)}/trash`, {
+        method: "POST",
+      }),
+
     restoreNotebook: (notebookId: string) =>
-      request<NotebookResponse>(`/api/v1/notebooks/${notebookId}/restore`, {
+      request<NotebookResponse>(`/api/v1/notebooks/${encodeURIComponent(notebookId)}/restore`, {
         method: "POST",
       }),
 
@@ -1241,19 +1078,26 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
 
     listApiTokens: () => request<ListApiTokensResponse>("/api/v1/api-tokens"),
 
-    createApiToken: (payload: { name: string; scopes: string[]; expiresAt?: string | null }) =>
+    createApiToken: (payload: { name: string; scopes: string[]; expiresAt?: string | null; notebookAccess?: TokenNotebookAccess[] | null; notebookAccessLevel?: TokenNotebookAccessLevel }) =>
       request<CreatedApiToken>("/api/v1/api-tokens", {
         method: "POST",
         body: JSON.stringify(payload),
       }),
 
+    updateApiToken: (tokenId: string, payload: { name?: string; scopes?: string[]; expiresAt?: string | null; notebookAccess?: TokenNotebookAccess[] | null; notebookAccessLevel?: TokenNotebookAccessLevel }) =>
+      request<ApiTokenUpdateResponse>(`/api/v1/api-tokens/${encodeURIComponent(tokenId)}`, {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      }),
+
     revokeApiToken: (tokenId: string) =>
-      request<{ ok: true }>(`/api/v1/api-tokens/${tokenId}`, {
+      request<{ ok: true }>(`/api/v1/api-tokens/${encodeURIComponent(tokenId)}`, {
         method: "DELETE",
       }),
 
     listMemos: (params: {
       notebookId?: string | null;
+      includeTotal?: boolean;
       includeDescendants?: boolean;
       q?: string;
       tag?: string;
@@ -1301,8 +1145,13 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
         search.set("limit", String(params.limit));
       }
 
+      if (params.includeTotal === false) search.set("includeTotal", "0");
       return request<ListMemosResponse>(`/api/v1/memos?${search.toString()}`);
     },
+
+    getImportCapabilities: () => request<{ protocolVersion: number; maxBatchSize: number; formats: string[]; importContext: string; accountId: string | null }>("/api/v1/imports/capabilities"),
+
+    importMemos: (payload: ImportMemosInput) => request<ImportMemosResponse>("/api/v1/imports/memos", { method: "POST", body: JSON.stringify(payload) }),
 
     createMemo: (payload: {
       notebookId: string;
@@ -1338,19 +1187,23 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
       title?: string | null;
       contentMarkdown?: string;
       tags?: string[];
-    }) => request<TemplateResponse>(`/api/v1/templates/${templateId}`, {
+    }) => request<TemplateResponse>(`/api/v1/templates/${encodeURIComponent(templateId)}`, {
       method: "PATCH",
       body: JSON.stringify(payload),
     }),
 
-    useTemplate: (templateId: string, notebookId: string) =>
-      request<MemoResponse>(`/api/v1/templates/${templateId}/use`, {
+    useTemplate: (templateId: string, notebookId: string, locale?: string, timeZone?: string) =>
+      request<MemoResponse>(`/api/v1/templates/${encodeURIComponent(templateId)}/use`, {
         method: "POST",
-        body: JSON.stringify({ notebookId }),
+        body: JSON.stringify({
+          notebookId,
+          ...(locale ? { locale } : {}),
+          ...(timeZone ? { timeZone } : {}),
+        }),
       }),
 
     deleteTemplate: (templateId: string) =>
-      request<{ ok: true }>(`/api/v1/templates/${templateId}`, { method: "DELETE" }),
+      request<{ ok: true }>(`/api/v1/templates/${encodeURIComponent(templateId)}`, { method: "DELETE" }),
 
     listScheduledTasks: (executorDeviceId?: string) => {
       const search = new URLSearchParams();
@@ -1483,37 +1336,83 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
       }
 
       const suffix = search.toString() ? `?${search.toString()}` : "";
-      return request<MemoResponse>(`/api/v1/memos/${memoId}${suffix}`);
+      return request<MemoResponse>(`/api/v1/memos/${encodeURIComponent(memoId)}${suffix}`);
     },
 
     getMemoShare: (memoId: string) =>
-      request<MemoShareResponse>(`/api/v1/memos/${memoId}/share`),
+      request<MemoShareResponse>(`/api/v1/memos/${encodeURIComponent(memoId)}/share`),
+
+    listMemoShares: (offset = 0, limit = 50) =>
+      request<ListMemoSharesResponse>(`/api/v1/memo-shares?offset=${offset}&limit=${limit}`),
 
     createMemoShare: (memoId: string) =>
-      request<{ share: MemoShare }>(`/api/v1/memos/${memoId}/share`, {
+      request<{ share: MemoShare }>(`/api/v1/memos/${encodeURIComponent(memoId)}/share`, {
         method: "POST",
         body: JSON.stringify({}),
       }),
 
-    updateMemoShare: (memoId: string, payload: { passwordProtected: boolean }) =>
-      request<{ share: MemoShare }>(`/api/v1/memos/${memoId}/share`, {
+    updateMemoShare: (memoId: string, payload: { passwordProtected?: boolean; password?: string; slug?: string | null; showUpdatedAt?: boolean; showBranding?: boolean; expiresAt?: string | null }) =>
+      request<{ share: MemoShare }>(`/api/v1/memos/${encodeURIComponent(memoId)}/share`, {
         method: "PATCH",
         body: JSON.stringify(payload),
       }),
 
+    getTableForm: (memoId: string) =>
+      request<{ form: TableFormSettings | null }>(`/api/v1/memos/${encodeURIComponent(memoId)}/form`),
+
+    updateTableForm: (memoId: string, payload: TableFormUpdateInput) =>
+      request<{ form: TableFormSettings }>(`/api/v1/memos/${encodeURIComponent(memoId)}/form`, {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      }),
+
+    getPublicTableForm: (token: string) =>
+      request<{ form: PublicTableForm }>(`/api/public/forms/${encodeURIComponent(token)}`),
+
+    unlockPublicTableForm: (token: string, password: string) =>
+      request<{ ok: true }>(`/api/public/forms/${encodeURIComponent(token)}/unlock`, {
+        method: "POST",
+        body: JSON.stringify({ password }),
+      }),
+
+    submitPublicTableForm: (token: string, cells: Record<string, unknown>) =>
+      request<{ ok: true }>(`/api/public/forms/${encodeURIComponent(token)}/submissions`, {
+        method: "POST",
+        body: JSON.stringify({ cells }),
+      }),
+
+    uploadPublicTableFormFile: (token: string, file: File) => {
+      const form = new FormData();
+      form.append("file", file, file.name || "attachment");
+      return request<{ resource: { id: string; filename: string; mimeType: string; byteSize: number } }>(
+        `/api/public/forms/${encodeURIComponent(token)}/resources`,
+        { method: "POST", body: form },
+      );
+    },
+
     revokeMemoShare: (memoId: string) =>
-      request<{ ok: true }>(`/api/v1/memos/${memoId}/share`, { method: "DELETE" }),
+      request<{ ok: true }>(`/api/v1/memos/${encodeURIComponent(memoId)}/share`, { method: "DELETE" }),
 
     createMemoEditSession: (memoId: string) =>
-      request<{ editSession: MemoEditSession }>(`/api/v1/memos/${memoId}/edit-sessions`, {
+      request<{ editSession: MemoEditSession }>(`/api/v1/memos/${encodeURIComponent(memoId)}/edit-sessions`, {
         method: "POST",
         body: JSON.stringify({}),
       }),
 
-    listMemoRevisions: (memoId: string) => request<ListMemoRevisionsResponse>(`/api/v1/memos/${memoId}/revisions`),
+    tableRecordChanges: (memoId: string, payload: { since: number; through?: number; after?: import("@edgeever/shared").TableChangeCursor }) =>
+      request<import("@edgeever/shared").TableChangesPage>(`/api/v1/memos/${encodeURIComponent(memoId)}/table/changes`, {
+        method: "POST", body: JSON.stringify(payload),
+      }),
+
+    updateTableRecords: (memoId: string, payload: import("@edgeever/shared").TableRowMutation) =>
+      request<{ receipt: import("@edgeever/shared").TableRowReceipt }>(`/api/v1/memos/${encodeURIComponent(memoId)}/table/records`, {
+        method: "PATCH", body: JSON.stringify(payload),
+      }),
+
+    listMemoRevisions: (memoId: string) => request<ListMemoRevisionsResponse>(`/api/v1/memos/${encodeURIComponent(memoId)}/revisions`),
 
     restoreMemoRevision: (memoId: string, revisionId: string) =>
-      request<MemoResponse>(`/api/v1/memos/${memoId}/revisions/${revisionId}/restore`, {
+      request<MemoResponse>(`/api/v1/memos/${encodeURIComponent(memoId)}/revisions/${encodeURIComponent(revisionId)}/restore`, {
         method: "POST",
         body: JSON.stringify({}),
       }),
@@ -1526,24 +1425,14 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
         body: JSON.stringify({ filename }),
       }),
 
-    updateResourceContent: (resourceId: string, file: Blob, expectedContentHash: string) => {
-      const form = new FormData();
-      form.append("file", file);
-      form.append("expectedContentHash", expectedContentHash);
-      form.append("mimeType", file.type || "application/octet-stream");
-      if (file instanceof File) form.append("filename", file.name);
-      return request<ResourceResponse>(`/api/v1/resources/${encodeURIComponent(resourceId)}/blob`, {
-        method: "PUT",
-        body: form,
-      });
-    },
+    updateResourceContent: resources.updateResourceContent,
 
     deleteResource: (resourceId: string) =>
       request<{ ok: true }>(`/api/v1/resources/${encodeURIComponent(resourceId)}`, {
         method: "DELETE",
       }),
 
-    getMarkdownExportPage: (offset = 0, limit = 50, memoIds?: string[]) => {
+    getMarkdownExportPage: (offset = 0, limit = 50, memoIds?: string[], cursor?: string) => {
       const search = new URLSearchParams({
         offset: String(offset),
         limit: String(limit),
@@ -1551,55 +1440,28 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
       if (memoIds && memoIds.length > 0) {
         search.set("ids", memoIds.join(","));
       }
+      if (offset > 0) search.set("includeTotal", "0");
+      if (cursor !== undefined) search.set("cursor", cursor);
       return request<MarkdownExportPage>(`/api/v1/exports/markdown?${search.toString()}`);
     },
 
-    getJsonBackupPage: (offset = 0, limit = 25) =>
-      request<JsonBackupPage>(`/api/v1/backups/json?offset=${offset}&limit=${limit}`),
-
-    restoreJsonNotebooks: (notebooks: JsonBackupNotebook[]) =>
-      request<{ ok: true }>("/api/v1/restores/json/notebooks", {
-        method: "POST",
-        body: JSON.stringify({ notebooks }),
-      }),
-
-    restoreJsonMemos: (memos: JsonBackupMemo[]) =>
-      request<{ ok: true }>("/api/v1/restores/json/memos", {
-        method: "POST",
-        body: JSON.stringify({ memos }),
-      }),
-
-    restoreJsonAiPrompts: (prompts: JsonBackupAiPrompt[]) =>
-      request<{ ok: true }>("/api/v1/restores/json/ai-prompts", {
-        method: "POST",
-        body: JSON.stringify({ prompts }),
-      }),
-
-    createJsonResourceRestoreSink,
-
-    restoreJsonResource: async (resourceId: string, metadata: JsonBackupMemo["resources"][number], file: Blob) => {
-      const sink = await createJsonResourceRestoreSink(resourceId, metadata);
-      const reader = file.stream().getReader();
-      try {
-        while (true) {
-          const next = await reader.read();
-          if (next.done) break;
-          await sink.write(next.value);
-        }
-        await sink.close();
-        return { ok: true as const };
-      } catch (error) {
-        await sink.abort();
-        throw error;
-      } finally {
-        reader.releaseLock();
-      }
+    getJsonBackupPage: (offset = 0, limit = 25, cursor?: string) => {
+      const search = new URLSearchParams({ offset: String(offset), limit: String(limit) });
+      if (offset > 0) search.set("includeTotal", "0");
+      if (cursor !== undefined) search.set("cursor", cursor);
+      return request<JsonBackupPage>(`/api/v1/backups/json?${search}`);
     },
 
-    getResourceResponse: (resourceUrl: string, init?: RequestInit) =>
-      requestResourceResponse(resourceUrl, init),
+    getJsonBackupState: () => request<BackupState>("/api/v1/backups/state"),
 
-    getResourceBlob: (resourceUrl: string) => requestBlob(resourceUrl),
+    getJsonBackupData: <T>(version: BackupVersion, query: Record<string, string>) => {
+      const search = new URLSearchParams({ ...query, identity: version.identity, revision: version.backupRevision });
+      return request<T>(`/api/v1/backups/data?${search}`);
+    },
+
+    ...backupRestore,
+    getResourceResponse: resources.getResourceResponse,
+    getResourceBlob: resources.getResourceBlob,
 
     downloadGithubPluginAsset: (
       owner: string,
@@ -1633,6 +1495,23 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
       return response.text();
     },
 
+    getCommunityPluginRegistry: async () => {
+      const { context, response } = await send("/api/v1/plugins/community-registry", undefined, { setJsonContentType: false });
+      if (response.status === 404) return null;
+      if (!response.ok) await throwRequestError(context, response, "Community registry request failed");
+      return {
+        bytes: await response.arrayBuffer(),
+        signatureBase64: response.headers.get("x-edgeever-community-registry-signature") ?? "",
+      };
+    },
+
+    getCommunityPluginStats: async () => {
+      const { context, response } = await send("/api/v1/plugins/community-stats", undefined, { setJsonContentType: false });
+      if (response.status === 404) return null;
+      if (!response.ok) await throwRequestError(context, response, "Community plugin stats request failed");
+      return response.json() as Promise<unknown>;
+    },
+
     getGithubPluginRelease: async (owner: string, repository: string, releaseTag: string) => {
       const path = `/api/v1/plugins/github/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/releases/tags/${encodeURIComponent(releaseTag)}`;
       const { context, response } = await send(path, undefined, { setJsonContentType: false });
@@ -1652,26 +1531,17 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
       }>;
     },
 
-    uploadMemoResource: (memoId: string, file: Blob | FormData) => {
-      // Small files do not benefit from an upload session's three round trips.
-      // Keep large attachments on the bounded-memory, resumable path.
-      if (!(file instanceof FormData) && file.size > MAX_SINGLE_REQUEST_UPLOAD_BYTES) {
-        return uploadMemoResourceMultipart(memoId, file);
-      }
-      const form = file instanceof FormData ? file : new FormData();
-      if (!(file instanceof FormData)) {
-        const filename = "name" in file && typeof file.name === "string" && file.name.trim()
-          ? file.name
-          : "attachment";
-        form.append("file", file, filename);
-      }
-      return request<ResourceResponse>(`/api/v1/memos/${encodeURIComponent(memoId)}/resources`, {
-        method: "POST",
-        body: form,
-      });
-    },
+    uploadPublishImage: (image: Blob) => request<{ url: string }>("/api/v1/publish-images", {
+      method: "POST",
+      headers: { "Content-Type": image.type },
+      body: image,
+    }),
 
-    uploadMemoResourceParts,
+    uploadMemoResource: resources.uploadMemoResource,
+
+    claimPosterRender: () => request<{ job: null | { id: string; memoId: string; expectedRevision: number; templateId: string | null; claimToken: string; expiresAt: string } }>("/api/v1/poster-render/claim", { method: "POST", body: "{}" }),
+    completePosterRender: (id: string, input: { claimToken: string; document?: import("@edgeever/shared").PosterDocument; errorCode?: "render_failed" | "revision_conflict" | "client_timeout" }) => request<{ job: { status: string } }>(`/api/v1/poster-render/${encodeURIComponent(id)}/complete`, { method: "POST", body: JSON.stringify(input) }),
+    uploadMemoResourceParts: resources.uploadMemoResourceParts,
 
     updateMemo: (
       memoId: string,
@@ -1685,10 +1555,12 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
         contentJson?: TiptapDoc;
         contentMarkdown?: string;
         tags?: string[];
+        createdAt?: string;
+        updatedAt?: string;
         allowDestructiveOverwrite?: boolean;
       }
     ) =>
-      request<MemoResponse>(`/api/v1/memos/${memoId}`, {
+      request<MemoResponse>(`/api/v1/memos/${encodeURIComponent(memoId)}`, {
         method: "PATCH",
         body: JSON.stringify(payload),
       }),
@@ -1701,15 +1573,21 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
       }
 
       const suffix = search.toString() ? `?${search.toString()}` : "";
-      return request<{ ok: true }>(`/api/v1/memos/${memoId}${suffix}`, {
+      return request<{ ok: true }>(`/api/v1/memos/${encodeURIComponent(memoId)}${suffix}`, {
         method: "DELETE",
       });
     },
 
     restoreMemo: (memoId: string) =>
-      request<MemoResponse>(`/api/v1/memos/${memoId}/restore`, {
+      request<MemoResponse>(`/api/v1/memos/${encodeURIComponent(memoId)}/restore`, {
         method: "POST",
         body: JSON.stringify({}),
+      }),
+
+    duplicateMemo: (memoId: string, payload: { notebookId?: string; title?: string } = {}) =>
+      request<MemoResponse>(`/api/v1/memos/${encodeURIComponent(memoId)}/duplicate`, {
+        method: "POST",
+        body: JSON.stringify(payload),
       }),
 
     mergeMemos: (payload: { memoIds: string[]; notebookId?: string; title?: string }) =>
@@ -1724,13 +1602,3 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
       }),
   };
 };
-
-const normalizeBaseUrl = (value?: string) => {
-  if (!value) {
-    return "";
-  }
-
-  return value.replace(/\/+$/, "");
-};
-
-const isAbsoluteHttpUrl = (value: string) => /^https?:\/\//i.test(value);

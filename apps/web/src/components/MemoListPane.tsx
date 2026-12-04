@@ -11,9 +11,11 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
+import { publishImageErrorMessage } from "@/lib/publish-image-host";
 import * as m from "motion/react-m";
 import {
   X,
@@ -21,12 +23,9 @@ import {
   ChevronDown,
   Search,
   MoreHorizontal,
-  Tags,
-  Archive,
+  Tag,
   Trash2,
-  KeyRound,
   CheckSquare,
-  ArrowDownWideNarrow,
   LayoutList,
   List,
   FileText as FileIcon,
@@ -36,25 +35,25 @@ import {
   Folder,
   Merge,
   FilePlus2,
-  Compass,
-  Layers,
-  Settings,
   MoreVertical,
-  CheckCircle2,
   TagX,
   Image as ImageIcon,
   Share2,
+  Globe,
   FileDown,
   FileCode2,
   FileUp,
   Printer,
   Pencil,
   Copy,
+  CopyPlus,
+  ClipboardType,
 } from "lucide-react";
+import { IconTooltip } from "./editor/EditorPaneChrome";
 import { Button } from "@/components/ui/button";
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import {
   DropdownMenu,
+  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuSeparator,
@@ -65,7 +64,10 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from "@/components/ui/select";
 import { MemoCard } from "./MemoCard";
+import { preopenNotePrintWindow } from "@/lib/note-print-window";
+import { MemoNotebookSites } from "./MemoNotebookSites";
 import { ClipboardCopyNotice } from "./ClipboardCopyNotice";
+import { WeChatCopyProgress } from "./WeChatCopyProgress";
 import { cn } from "@/lib/utils";
 import { WORKSPACE_PAGE_TITLE_CLASSNAME } from "@/lib/workspace-ui";
 import type { Notebook, MemoSummary } from "@edgeever/shared";
@@ -76,10 +78,11 @@ import type {
   MemoListDensity,
   MemoContextMenuState,
   MemoDocumentAction,
+  MemoWeChatCopyResult,
   NotebookMoveOption,
 } from "@/lib/app-helpers";
 import { contentEnterMotion, paneEnterMotion } from "@/lib/motion";
-import type { SyncQueueSummary } from "@/lib/sync-queue";
+import { api } from "@/lib/api";
 import { isLocalMemoId } from "@/lib/local-mirror";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import {
@@ -88,6 +91,8 @@ import {
   getNotebookMoveOptions,
   resolveSelectionMoveTargetNotebookId,
   readMemoListDensityPreference,
+  readCompactMemoDescriptionPreference,
+  writeCompactMemoDescriptionPreference,
   writeMemoListDensityPreference,
 } from "@/lib/app-helpers";
 import {
@@ -261,7 +266,7 @@ export const MemoSelectionActionBar = ({
 
 const getMobileFilterIcon = (filterMode: MemoFilterMode) => {
   if (filterMode === "tagged") {
-    return <Tags className="h-4 w-4" />;
+    return <Tag className="h-4 w-4" />;
   }
   if (filterMode === "untagged") {
     return <TagX className="h-4 w-4" />;
@@ -345,20 +350,6 @@ const MobileSelectionActionBar = ({
   );
 };
 
-const CheckCircleCheck = ({ className }: { className?: string }) => (
-  <svg
-    className={cn("h-4 w-4 fill-current", className)}
-    viewBox="0 0 20 20"
-    xmlns="http://www.w3.org/2000/svg"
-  >
-    <path
-      fillRule="evenodd"
-      d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z"
-      clipRule="evenodd"
-    />
-  </svg>
-);
-
 export const MemoListPane = ({
   notebooks,
   notebook,
@@ -393,12 +384,14 @@ export const MemoListPane = ({
   onTogglePinMemo,
   onMoveMemo,
   onRequestDocumentAction,
+  onCopyMemoToWeChat,
   onMoveSelectedMemos,
   onPinSelectedMemos,
   onExportSelectedMemos,
   onDeleteSelectedMemos,
   onEmptyTrash,
   onMerge,
+  onDuplicateMemo,
   onEnterSelectionMode,
   onClearSelection,
   onToggleMemo,
@@ -411,7 +404,6 @@ export const MemoListPane = ({
   onOpenTrash,
   onBackFromTrash,
   onClearTag,
-  onOpenSettings,
   onSyncMemos,
   onCreateMemo,
   onImportMarkdownFiles,
@@ -423,11 +415,8 @@ export const MemoListPane = ({
   setMobileMoveOpen,
   mobileMoreOpen,
   setMobileMoreOpen,
-  desktopFilterOpen,
   setDesktopFilterOpen,
-  desktopSortOpen,
   setDesktopSortOpen,
-  desktopActionsOpen,
   setDesktopActionsOpen,
   isLoading,
   isRefreshing,
@@ -470,8 +459,10 @@ export const MemoListPane = ({
   onDeleteMemo: (memoId: string) => void;
   onRestoreMemo: (memoId: string) => void;
   onTogglePinMemo: (memo: MemoSummary) => void;
+  onDuplicateMemo: (memo: MemoSummary) => void;
   onMoveMemo: (memoId: string, notebookId: string) => void;
   onRequestDocumentAction: (memoId: string, action: MemoDocumentAction, printWindow?: Window | null) => void;
+  onCopyMemoToWeChat: (memoId: string) => Promise<MemoWeChatCopyResult>;
   onMoveSelectedMemos: (notebookId: string) => void;
   onPinSelectedMemos: (pinned: boolean) => void;
   onExportSelectedMemos: () => void;
@@ -490,7 +481,6 @@ export const MemoListPane = ({
   onOpenTrash: () => void;
   onBackFromTrash: () => void;
   onClearTag: () => void;
-  onOpenSettings: () => void;
   onSyncMemos: () => void;
   onCreateMemo: () => void;
   onImportMarkdownFiles: (files: File[]) => void;
@@ -512,10 +502,27 @@ export const MemoListPane = ({
 }) => {
   const { t } = useTranslation();
   const [memoContextMenu, setMemoContextMenu] = useState<MemoContextMenuState | null>(null);
+  const contextShareMemoId = memoContextMenu?.memo.id;
+  const contextShareQuery = useQuery({
+    queryKey: ["memo-share", contextShareMemoId ?? ""],
+    queryFn: () => {
+      if (!contextShareMemoId) throw new Error("Memo share query requires a memo id");
+      return api.getMemoShare(contextShareMemoId);
+    },
+    enabled: Boolean(contextShareMemoId && !isLocalMemoId(contextShareMemoId)),
+    retry: false,
+    staleTime: 30_000,
+  });
   const [listDensity, setListDensity] = useState<MemoListDensity>(() => readMemoListDensityPreference());
+  const [showCompactDescription, setShowCompactDescription] = useState(readCompactMemoDescriptionPreference);
   const [lastSelectedMemoId, setLastSelectedMemoId] = useState<string | null>(null);
   const [moveTargetNotebookId, setMoveTargetNotebookId] = useState("");
   const [memoIdCopyNotice, setMemoIdCopyNotice] = useState<{ status: "copied" | "error"; id: string } | null>(null);
+  const [wechatCopyNotice, setWechatCopyNotice] = useState<"copied" | "error" | null>(null);
+  const [wechatCopyError, setWechatCopyError] = useState<string | null>(null);
+  const [wechatCopyPending, setWechatCopyPending] = useState(false);
+  const wechatCopyPendingRef = useRef(false);
+  const wechatCopyNoticeTimerRef = useRef<number | null>(null);
   const [fileDragActive, setFileDragActive] = useState(false);
 
   const filterOptions = useMemo(() => getMemoFilterOptions(t), [t]);
@@ -526,12 +533,18 @@ export const MemoListPane = ({
   const selectedMemosInList = useMemo(() => memos.filter((memo) => selectedMemoIds.has(memo.id)), [memos, selectedMemoIds]);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const [searchFocused, setSearchFocused] = useState(false);
   const mobileSearchInputRef = useRef<HTMLInputElement | null>(null);
   const listRootRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => () => {
+    if (wechatCopyNoticeTimerRef.current !== null) {
+      window.clearTimeout(wechatCopyNoticeTimerRef.current);
+    }
+  }, []);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const [listScrollElement, setListScrollElement] = useState<HTMLDivElement | null>(null);
   const [isDesktopList, setIsDesktopList] = useState(isDesktopViewport);
-  const moveTargetSelectRef = useRef<HTMLSelectElement | null>(null);
   const previousSelectionModeRef = useRef(selectionMode);
   const skipSelectedMemoAutoScrollRef = useRef(false);
   const setListScrollNode = useCallback((node: HTMLDivElement | null) => {
@@ -541,7 +554,7 @@ export const MemoListPane = ({
   const memoListVirtualizer = useVirtualizer({
     count: memos.length,
     getScrollElement: () => listScrollElement,
-    estimateSize: () => estimateMemoListItemSize(listDensity, isDesktopList),
+    estimateSize: () => estimateMemoListItemSize(listDensity, isDesktopList, showCompactDescription),
     overscan: MEMO_LIST_VIRTUAL_OVERSCAN,
     gap: isDesktopList ? 0 : MEMO_LIST_MOBILE_ITEM_GAP_PX,
     getItemKey: (index) => memos[index]?.id ?? index,
@@ -595,12 +608,11 @@ export const MemoListPane = ({
           ? t("workspace.selection.updatingPin")
           : selectionPinLabel;
   const selectionToggleTitle = canToggleVisibleMemoSelection ? visibleSelectionToggleLabel : t("memoList.noSelectableInList");
-  const moveTargetTitle =
-    view === "trash" ? t("workspace.selection.trashCannotMove") : notebooks.length === 0 ? t("workspace.selection.noMovableNotebook") : isMoving ? t("workspace.selection.moving") : t("memoList.moveToNotebook");
   const searchActive = Boolean(search.trim());
   const hasListConstraint = searchActive || filterMode !== "all" || Boolean(selectedTag);
   const activeFilterLabel = filterOptions.find((option) => option.value === filterMode)?.label ?? t("options.memoFilter.all");
   const activeSortLabel = memoSortOptions.find((option) => option.value === sortMode)?.label ?? t("options.memoSort.updatedDesc");
+  const activeListDensityLabel = listDensity === "compact" ? t("memoList.compactList") : t("memoList.previewList");
   const syncMemosTitle = !canSyncMemos
     ? t("memoList.manualSyncOffline")
     : isSyncingMemos
@@ -641,7 +653,7 @@ export const MemoListPane = ({
     }
 
     const { memo } = memoContextMenu;
-    const printWindow = action === "export-pdf" ? window.open("about:blank", "_blank") : undefined;
+    const printWindow = action === "export-pdf" ? preopenNotePrintWindow() : undefined;
     setMemoContextMenu(null);
     onRequestDocumentAction(memo.id, action, printWindow);
   };
@@ -653,6 +665,32 @@ export const MemoListPane = ({
     const copied = await copyTextToClipboard(memo.id);
     setMemoIdCopyNotice({ status: copied ? "copied" : "error", id: memo.id });
     window.setTimeout(() => setMemoIdCopyNotice(null), copied ? 2200 : 3000);
+  };
+
+  const handleCopyContextMemoToWeChat = async () => {
+    const memo = memoContextMenu?.memo;
+    if (!memo || memo.diagramKind || memo.structuredTable || memo.infographic || memo.poster || memo.whiteboard || wechatCopyPendingRef.current) return;
+    setMemoContextMenu(null);
+    wechatCopyPendingRef.current = true;
+    if (wechatCopyNoticeTimerRef.current !== null) {
+      window.clearTimeout(wechatCopyNoticeTimerRef.current);
+    }
+    setWechatCopyNotice(null);
+    setWechatCopyError(null);
+    setWechatCopyPending(true);
+    try {
+      const result = await onCopyMemoToWeChat(memo.id);
+      if (result === "editor") return;
+      setWechatCopyNotice(result);
+      wechatCopyNoticeTimerRef.current = window.setTimeout(() => setWechatCopyNotice(null), result === "copied" ? 2200 : 2600);
+    } catch (error) {
+      setWechatCopyError(publishImageErrorMessage(error));
+      setWechatCopyNotice("error");
+      wechatCopyNoticeTimerRef.current = window.setTimeout(() => setWechatCopyNotice(null), 8000);
+    } finally {
+      wechatCopyPendingRef.current = false;
+      setWechatCopyPending(false);
+    }
   };
 
   useEffect(() => {
@@ -696,7 +734,7 @@ export const MemoListPane = ({
 
   useEffect(() => {
     memoListVirtualizer.measure();
-  }, [isDesktopList, listDensity, memoListVirtualizer]);
+  }, [isDesktopList, listDensity, showCompactDescription, memoListVirtualizer]);
 
   useEffect(() => {
     if (!hasMoreMemos || isLoadingMoreMemos) {
@@ -871,15 +909,7 @@ export const MemoListPane = ({
   };
 
   const openMemoContextMenuAt = (memo: MemoSummary, clientX: number, clientY: number) => {
-    const menuWidth = 224;
-    // Keep enough room for the full action list. Radix can still adjust the
-    // final position, but this prevents the initial placement from starting
-    // below the viewport on short or zoomed desktop viewports.
-    const menuHeight = view === "trash" ? 216 : 356;
-    const x = Math.min(clientX, Math.max(12, window.innerWidth - menuWidth - 12));
-    const y = Math.min(clientY, Math.max(12, window.innerHeight - menuHeight - 12));
-
-    setMemoContextMenu({ memo, x, y });
+    setMemoContextMenu({ memo, x: clientX, y: clientY });
   };
 
   const handleOpenMemoContextMenu = (memo: MemoSummary, event: MouseEvent<HTMLElement>) => {
@@ -899,7 +929,7 @@ export const MemoListPane = ({
     setMemoContextMenu(null);
   };
 
-  const handleOpenSelectionKeyboardContextMenu = (memo: MemoSummary, target: HTMLElement) => {
+  const handleOpenSelectionKeyboardContextMenu = (memo: MemoSummary) => {
     if (!isDesktopViewport()) {
       return;
     }
@@ -955,29 +985,14 @@ export const MemoListPane = ({
     onFilterModeChange(value);
   };
 
+  const handleCompactDescriptionChange = (show: boolean) => {
+    setShowCompactDescription(show);
+    writeCompactMemoDescriptionPreference(show);
+  };
+
   const handleListDensityChange = (value: MemoListDensity) => {
     setListDensity(value);
     writeMemoListDensityPreference(value);
-  };
-
-  const handleMoveTargetSelectKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.currentTarget.blur();
-      listRootRef.current?.focus();
-      return;
-    }
-
-    if (event.key !== "Enter") {
-      return;
-    }
-
-    if (selectedMemoIds.size === 0 || !moveTargetNotebookId || isMoving || view === "trash") {
-      return;
-    }
-
-    event.preventDefault();
-    onMoveSelectedMemos(moveTargetNotebookId);
   };
 
   const handleListKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -1045,11 +1060,11 @@ export const MemoListPane = ({
       onDrop={handleFileDrop}
     >
       {fileDragActive && (
-        <div className="pointer-events-none absolute inset-2 z-40 flex items-center justify-center rounded-lg border-2 border-dashed border-emerald-500 bg-emerald-50/95 p-6 text-center shadow-lg backdrop-blur-sm">
+        <div className="pointer-events-none absolute inset-2 z-40 flex items-center justify-center rounded-lg border-2 border-dashed border-slate-400 bg-slate-50/95 p-6 text-center shadow-lg backdrop-blur-sm">
           <div>
-            <FileUp className="mx-auto h-8 w-8 text-emerald-600" />
-            <div className="mt-3 text-sm font-semibold text-emerald-950">{t("memoList.dropMarkdownTitle")}</div>
-            <div className="mt-1 text-xs text-emerald-800">{t("memoList.dropMarkdownDescription")}</div>
+            <FileUp className="mx-auto h-8 w-8 text-slate-700" />
+            <div className="mt-3 text-sm font-semibold text-slate-950">{t("memoList.dropMarkdownTitle")}</div>
+            <div className="mt-1 text-xs text-slate-600">{t("memoList.dropMarkdownDescription")}</div>
           </div>
         </div>
       )}
@@ -1080,13 +1095,14 @@ export const MemoListPane = ({
             </button>
             <div
               className={cn(
-                "flex h-9 min-w-0 flex-1 items-center gap-2 rounded-full border bg-card px-3 text-sm shadow-[0_8px_18px_rgba(15,23,42,0.05)] transition",
+                "flex h-9 min-w-0 flex-1 items-center gap-2 rounded-full border px-3 text-sm text-slate-500 transition-colors",
                 searchActive
-                  ? "border-emerald-400 bg-emerald-50/80 text-emerald-700 ring-2 ring-emerald-200/70"
-                  : "border-slate-200 text-slate-500"
+                  ? "bg-[color-mix(in_srgb,var(--workspace-sidebar)_78%,var(--workspace-memo-list))] text-slate-700"
+                  : "bg-[color-mix(in_srgb,var(--workspace-sidebar)_62%,var(--workspace-memo-list))]",
+                searchFocused || searchActive ? "border-[var(--workspace-divider)]" : "border-transparent",
               )}
             >
-              <Search className={cn("h-4 w-4 shrink-0", searchActive && "text-emerald-600")} />
+              <Search className="h-4 w-4 shrink-0" />
               <input
                 ref={mobileSearchInputRef}
                 type="text"
@@ -1098,6 +1114,8 @@ export const MemoListPane = ({
                 enterKeyHint="search"
                 spellCheck={false}
                 onChange={(event) => handleSearchChange(event.target.value)}
+                onFocus={() => setSearchFocused(true)}
+                onBlur={() => setSearchFocused(false)}
                 onKeyDown={(event) => {
                   if (event.key !== "Escape") {
                     return;
@@ -1201,181 +1219,17 @@ export const MemoListPane = ({
           </div>
         </div>
 
-        <div className="mb-3 hidden flex-wrap items-center justify-between gap-2 lg:flex">
-          <div className="flex min-w-0 flex-wrap items-center gap-1">
-            <Button
-              size="icon"
-              variant="ghost"
-              title={t("memoList.selectMemo")}
-              aria-label={t("memoList.selectMemo")}
-              onClick={onEnterSelectionMode}
-              disabled={!canEnterSelectionMode}
-            >
-              <CheckSquare className="h-4 w-4" />
-            </Button>
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <button
-                  className={cn(
-                    "flex h-8 w-8 shrink-0 items-center justify-center rounded-md border text-xs font-medium transition-all duration-200 outline-none",
-                    filterMode === "all"
-                      ? "border-slate-200 bg-card text-slate-600 hover:bg-slate-50 hover:text-slate-900"
-                      : "border-slate-300 bg-slate-100 text-slate-900 hover:bg-slate-200"
-                  )}
-                  title={t("memoList.filterTitle", { label: activeFilterLabel })}
-                >
-                  {getMobileFilterIcon(filterMode)}
-                </button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="start" className="w-44 bg-card border border-slate-200 rounded-md py-1 shadow-md">
-                {filterOptions.map((option: any) => (
-                  <DropdownMenuItem
-                    key={option.value}
-                    className={cn(
-                      "flex h-9 w-full items-center gap-2 px-3 text-left text-sm cursor-pointer outline-none",
-                      filterMode === option.value ? "bg-slate-100 text-slate-900" : "text-slate-700 hover:bg-slate-50"
-                    )}
-                    onClick={() => handleFilterModeChange(option.value)}
-                  >
-                    {getMobileFilterIcon(option.value)}
-                    <span className="min-w-0 flex-1 truncate">{option.label}</span>
-                  </DropdownMenuItem>
-                ))}
-              </DropdownMenuContent>
-            </DropdownMenu>
-
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <button
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-slate-200 bg-card text-xs font-medium text-slate-600 transition hover:bg-slate-50 hover:text-slate-900 outline-none"
-                  title={t("memoList.sortTitle", { label: activeSortLabel })}
-                >
-                  <ArrowDownWideNarrow className="h-4 w-4" />
-                </button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="start" className="w-44 bg-card border border-slate-200 rounded-md py-1 shadow-md">
-                {memoSortOptions.map((option: any) => (
-                  <DropdownMenuItem
-                    key={option.value}
-                    className={cn(
-                      "flex h-9 w-full items-center gap-2 px-3 text-left text-sm cursor-pointer outline-none",
-                      sortMode === option.value ? "bg-slate-100 text-slate-900" : "text-slate-700 hover:bg-slate-50"
-                    )}
-                    onClick={() => onSortModeChange(option.value)}
-                  >
-                    <span className="min-w-0 flex-1 truncate">{option.label}</span>
-                  </DropdownMenuItem>
-                ))}
-              </DropdownMenuContent>
-            </DropdownMenu>
-
-            <ToggleGroup
-              className="h-8 shrink-0 overflow-hidden rounded-md border border-border bg-card"
-              type="single"
-              value={listDensity}
-              onValueChange={(value) => {
-                if (value) {
-                  handleListDensityChange(value as MemoListDensity);
-                }
-              }}
-            >
-              <ToggleGroupItem
-                className="rounded-none border-0"
-                size="icon"
-                title={t("memoList.previewList")}
-                value="preview"
-                aria-label={t("memoList.previewList")}
-              >
-                <LayoutList className="h-4 w-4" />
-              </ToggleGroupItem>
-              <ToggleGroupItem
-                className="rounded-none border-0 border-l border-border"
-                size="icon"
-                title={t("memoList.compactList")}
-                value="compact"
-                aria-label={t("memoList.compactList")}
-              >
-                <List className="h-4 w-4" />
-              </ToggleGroupItem>
-            </ToggleGroup>
-          </div>
-          <div className="flex shrink-0 items-center gap-1">
-            <Button
-              size="icon"
-              variant="ghost"
-              title={syncMemosTitle}
-              aria-label={syncMemosTitle}
-              disabled={!canSyncMemos || isSyncingMemos}
-              onClick={onSyncMemos}
-            >
-              <RefreshCw className={cn("h-4 w-4", isSyncingMemos && "animate-spin")} />
-            </Button>
-            {view === "trash" && (
-              <Button
-                size="sm"
-                variant="danger"
-                title={t("memoList.emptyTrashTitle")}
-                onClick={onEmptyTrash}
-              >
-                <Trash2 className="h-4 w-4" />
-                {t("memoList.emptyTrash")}
-              </Button>
-            )}
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button
-                  size="icon"
-                  variant="ghost"
-                  title={t("memoList.more")}
-                  aria-label={t("memoList.moreActions")}
-                >
-                  <MoreHorizontal className="h-4 w-4" />
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-40 bg-card border border-slate-200 rounded-md py-1 shadow-md">
-                <DropdownMenuItem
-                  className="flex h-9 w-full items-center gap-2 px-3 text-left text-sm text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
-                  onClick={onOpenTags}
-                >
-                  <Tags className="h-4 w-4 text-slate-500" />
-                  {t("memoList.tags")}
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  className="flex h-9 w-full items-center gap-2 px-3 text-left text-sm text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
-                  onClick={onOpenAssets}
-                >
-                  <Archive className="h-4 w-4 text-slate-500" />
-                  {t("memoList.assets")}
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  className="flex h-9 w-full items-center gap-2 px-3 text-left text-sm text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
-                  onClick={view === "trash" ? onEmptyTrash : onOpenTrash}
-                >
-                  <Trash2 className="h-4 w-4 text-rose-700" />
-                  {view === "trash" ? t("memoList.emptyTrash") : t("memoList.trash")}
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  className="flex h-9 w-full items-center gap-2 px-3 text-left text-sm text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
-                  onClick={onOpenSettings}
-                >
-                  <KeyRound className="h-4 w-4 text-slate-500" />
-                  MCP Token
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </div>
-        </div>
-
         <div className={cn("items-center gap-2", mobileSearchActive ? "hidden lg:flex" : "flex")}>
           <div
             className={cn(
-              "flex h-mobile-control min-w-0 flex-1 items-center gap-2 rounded-full border px-3 text-sm transition-all duration-200 focus-within:ring-2 lg:rounded-md",
+              "flex h-mobile-control min-w-0 flex-1 items-center gap-2 rounded-full border px-3 text-sm text-slate-500 transition-colors lg:rounded-md",
               searchActive
-                ? "border-emerald-400 bg-emerald-50/80 text-emerald-700 shadow-[0_0_0_1px_rgba(52,211,153,0.18)] ring-1 ring-emerald-200 focus-within:border-emerald-500 focus-within:bg-card focus-within:ring-emerald-300/50"
-                : "border-slate-200 bg-card text-slate-500 hover:border-slate-300 focus-within:border-emerald-400/90 focus-within:bg-card focus-within:ring-emerald-200/60"
+                ? "bg-[color-mix(in_srgb,var(--workspace-sidebar)_78%,var(--workspace-memo-list))] text-slate-700"
+                : "bg-[color-mix(in_srgb,var(--workspace-sidebar)_62%,var(--workspace-memo-list))] hover:bg-[color-mix(in_srgb,var(--workspace-sidebar)_72%,var(--workspace-memo-list))]",
+              searchFocused || searchActive ? "border-[var(--workspace-divider)]" : "border-transparent"
             )}
           >
-            <Search className={cn("h-4 w-4 shrink-0", searchActive && "text-emerald-600")} />
+            <Search className="h-4 w-4 shrink-0" />
             <input
               ref={searchInputRef}
               type="text"
@@ -1387,6 +1241,8 @@ export const MemoListPane = ({
               enterKeyHint="search"
               spellCheck={false}
               onChange={(event) => handleSearchChange(event.target.value)}
+              onFocus={() => setSearchFocused(true)}
+              onBlur={() => setSearchFocused(false)}
               onKeyDown={(event) => {
                 if (event.key === "Escape" && search) {
                   event.preventDefault();
@@ -1409,6 +1265,112 @@ export const MemoListPane = ({
               </button>
             )}
           </div>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                className="hidden lg:inline-flex"
+                size="icon"
+                variant="ghost"
+                title={t("memoList.more")}
+                aria-label={t("memoList.moreActions")}
+              >
+                <MoreHorizontal className="h-4 w-4" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-52 border border-slate-200 bg-card py-1 shadow-md">
+              <DropdownMenuItem
+                className="flex h-9 w-full items-center gap-2 px-3 text-left text-xs text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
+                disabled={!canEnterSelectionMode}
+                onClick={onEnterSelectionMode}
+              >
+                <CheckSquare className="h-4 w-4 text-slate-500" />
+                {t("memoList.selectMemo")}
+              </DropdownMenuItem>
+              <DropdownMenuSub>
+                <DropdownMenuSubTrigger className="text-xs">{t("memoList.filterTitle", { label: activeFilterLabel })}</DropdownMenuSubTrigger>
+                <DropdownMenuSubContent className="w-44 border border-slate-200 bg-card py-1 shadow-md">
+                  {filterOptions.map((option: any) => (
+                    <DropdownMenuItem
+                      key={option.value}
+                      className={cn(
+                        "flex h-9 w-full items-center gap-2 px-3 text-left text-xs cursor-pointer outline-none",
+                        filterMode === option.value ? "bg-slate-100 text-slate-900" : "text-slate-700 hover:bg-slate-50",
+                      )}
+                      onClick={() => handleFilterModeChange(option.value)}
+                    >
+                      {getMobileFilterIcon(option.value)}
+                      <span className="min-w-0 flex-1 truncate">{option.label}</span>
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuSubContent>
+              </DropdownMenuSub>
+              <DropdownMenuSub>
+                <DropdownMenuSubTrigger className="text-xs">{t("memoList.sortTitle", { label: activeSortLabel })}</DropdownMenuSubTrigger>
+                <DropdownMenuSubContent className="w-44 border border-slate-200 bg-card py-1 shadow-md">
+                  {memoSortOptions.map((option: any) => (
+                    <DropdownMenuItem
+                      key={option.value}
+                      className={cn(
+                        "flex h-9 w-full items-center gap-2 px-3 text-left text-xs cursor-pointer outline-none",
+                        sortMode === option.value ? "bg-slate-100 text-slate-900" : "text-slate-700 hover:bg-slate-50",
+                      )}
+                      onClick={() => onSortModeChange(option.value)}
+                    >
+                      <span className="min-w-0 flex-1 truncate">{option.label}</span>
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuSubContent>
+              </DropdownMenuSub>
+              <DropdownMenuSub>
+                <DropdownMenuSubTrigger className="text-xs">{t("memoList.viewTitle", { label: activeListDensityLabel })}</DropdownMenuSubTrigger>
+                <DropdownMenuSubContent className="min-w-44 border border-slate-200 bg-card py-1 shadow-md">
+                  <DropdownMenuItem
+                    className={cn("text-xs", listDensity === "preview" && "bg-slate-100 text-slate-900")}
+                    onClick={() => handleListDensityChange("preview")}
+                  >
+                    <LayoutList className="h-4 w-4 text-slate-500" />
+                    {t("memoList.previewList")}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    className={cn("text-xs", listDensity === "compact" && "bg-slate-100 text-slate-900")}
+                    onClick={() => handleListDensityChange("compact")}
+                  >
+                    <List className="h-4 w-4 text-slate-500" />
+                    {t("memoList.compactList")}
+                  </DropdownMenuItem>
+                </DropdownMenuSubContent>
+              </DropdownMenuSub>
+              {listDensity === "compact" && (
+                <DropdownMenuCheckboxItem
+                  className="text-xs"
+                  checked={showCompactDescription}
+                  onCheckedChange={handleCompactDescriptionChange}
+                >
+                  {t("memoList.showDescription")}
+                </DropdownMenuCheckboxItem>
+              )}
+              <DropdownMenuItem
+                className="flex h-9 w-full items-center gap-2 px-3 text-left text-xs text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
+                disabled={!canSyncMemos || isSyncingMemos}
+                onClick={onSyncMemos}
+              >
+                <RefreshCw className={cn("h-4 w-4 text-slate-500", isSyncingMemos && "animate-spin")} />
+                {syncMemosTitle}
+              </DropdownMenuItem>
+              {view === "trash" && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    className="flex h-9 w-full items-center gap-2 px-3 text-left text-xs text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
+                    onClick={onEmptyTrash}
+                  >
+                    <Trash2 className="h-4 w-4 text-rose-700" />
+                    {t("memoList.emptyTrash")}
+                  </DropdownMenuItem>
+                </>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
           <div className="flex shrink-0 items-center gap-2 lg:hidden">
             {mobileFilterOptions.map((option: any) => (
               <button
@@ -1434,16 +1396,13 @@ export const MemoListPane = ({
         {hasListConstraint && (
           <m.div
             className={cn(
-              "mt-3 flex min-h-8 items-center gap-2 rounded-md border px-3 py-1.5 text-xs",
-              searchActive
-                ? "border-emerald-200 bg-emerald-50 text-emerald-800 shadow-[inset_3px_0_0_#10b981]"
-                : "border-slate-200 bg-card text-slate-500"
+              "mt-3 flex min-h-8 items-center gap-2 rounded-md bg-slate-100 px-3 py-1.5 text-xs text-slate-600",
             )}
             role="status"
             {...contentEnterMotion}
           >
             {searchActive && (
-              <span className="flex shrink-0 items-center gap-1 rounded-full bg-emerald-500 px-2 py-1 font-semibold text-white">
+              <span className="flex shrink-0 items-center gap-1 font-medium text-slate-700">
                 <Search className="h-3 w-3" />
                 {t("memoList.searchActive")}
               </span>
@@ -1459,7 +1418,7 @@ export const MemoListPane = ({
             <button
               className={cn(
                 "shrink-0 font-semibold transition",
-                searchActive ? "text-emerald-800 hover:text-emerald-950" : "text-slate-600 hover:text-slate-950"
+                "text-slate-600 hover:text-slate-950"
               )}
               type="button"
               onClick={searchActive ? handleClearSearch : handleResetListConstraints}
@@ -1472,7 +1431,7 @@ export const MemoListPane = ({
 
       <div
         ref={setListScrollNode}
-        className="relative min-h-0 flex-1 overflow-y-auto p-3 pb-[calc(7rem+env(safe-area-inset-bottom))] lg:px-0 lg:pb-3 lg:[scrollbar-gutter:stable_both-edges]"
+        className="relative min-h-0 flex-1 overflow-y-auto p-3 pb-[calc(7rem+env(safe-area-inset-bottom))] lg:px-2 lg:py-2 lg:pb-3 lg:[scrollbar-gutter:stable_both-edges]"
       >
         {isLoading || (isRefreshing && memos.length === 0) ? (
           <div className="px-2 py-4 text-sm text-slate-500">{t("memoList.fetchingLatest")}</div>
@@ -1507,7 +1466,7 @@ export const MemoListPane = ({
             )}
           </div>
         ) : (
-          <div className="lg:overflow-hidden lg:rounded-sm lg:border-y lg:border-slate-200 lg:bg-card">
+          <div className="lg:overflow-hidden">
             <div className="relative w-full" style={{ height: `${memoListVirtualizer.getTotalSize()}px` }}>
               {memoListVirtualizer.getVirtualItems().map((virtualRow) => {
                 const memo = memos[virtualRow.index];
@@ -1532,6 +1491,7 @@ export const MemoListPane = ({
                       isTrashView={view === "trash"}
                       selectionMode={selectionMode}
                       listDensity={listDensity}
+                      showCompactDescription={showCompactDescription}
                       sortMode={view === "trash" ? "updated-desc" : sortMode}
                       multiSelectKeyDown={multiSelectKeyDown}
                       onOpen={() => onOpenMemo(memo.id)}
@@ -1540,7 +1500,7 @@ export const MemoListPane = ({
                       onDelete={() => onDeleteMemo(memo.id)}
                       onOpenContextMenu={(event) => handleOpenMemoContextMenu(memo, event)}
                       onOpenSelectionContextMenu={(event) => handleOpenSelectionContextMenu(memo, event)}
-                      onOpenSelectionKeyboardContextMenu={(target) => handleOpenSelectionKeyboardContextMenu(memo, target)}
+                      onOpenSelectionKeyboardContextMenu={() => handleOpenSelectionKeyboardContextMenu(memo)}
                       onOpenKeyboardContextMenu={(target) => handleOpenMemoKeyboardContextMenu(memo, target)}
                       onToggle={(event) => handleToggleMemo(memo.id, event)}
                     />
@@ -1563,16 +1523,22 @@ export const MemoListPane = ({
         <div style={{ position: "fixed", left: memoContextMenu.x, top: memoContextMenu.y, zIndex: 100 }}>
           <DropdownMenu modal={false} open={true} onOpenChange={(open) => { if (!open) setMemoContextMenu(null); }}>
             <DropdownMenuTrigger asChild>
-              <span className="sr-only" />
+              <span className="block h-0 w-0" />
             </DropdownMenuTrigger>
             <DropdownMenuContent
+              // A side anchor lets Radix shift the full menu vertically using
+              // its measured height, even when neither side of the click fits.
+              side="right"
+              sideOffset={0}
               align="start"
+              sticky="always"
+              collisionPadding={12}
               onCloseAutoFocus={(event) => event.preventDefault()}
-              className="max-h-[calc(100dvh-1.5rem)] w-56 max-w-[calc(100vw-1.5rem)] overflow-y-auto bg-card border border-slate-200 rounded-md py-1 shadow-md duration-0 data-[state=open]:animate-none data-[state=closed]:animate-none"
+              className="max-h-[min(calc(100dvh-1.5rem),var(--radix-dropdown-menu-content-available-height))] w-56 max-w-[calc(100vw-1.5rem)] overflow-y-auto bg-card border border-slate-200 rounded-md py-1 shadow-md duration-0 data-[state=open]:animate-none data-[state=closed]:animate-none"
               data-memo-actions-menu
             >
               <DropdownMenuItem
-                className="flex h-9 w-full items-center gap-2 px-3 text-left text-sm text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
+                className="flex h-9 w-full items-center gap-2 px-3 text-left text-xs text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
                 onClick={() => {
                   const { memo } = memoContextMenu;
                   setMemoContextMenu(null);
@@ -1583,7 +1549,7 @@ export const MemoListPane = ({
                 {t("memoList.openMemo")}
               </DropdownMenuItem>
               <DropdownMenuItem
-                className="flex h-9 w-full items-center gap-2 px-3 text-left text-sm text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
+                className="flex h-9 w-full items-center gap-2 px-3 text-left text-xs text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
                 onClick={() => {
                   const { memo } = memoContextMenu;
                   setMemoContextMenu(null);
@@ -1595,7 +1561,7 @@ export const MemoListPane = ({
               </DropdownMenuItem>
               {view !== "trash" && (
                 <DropdownMenuItem
-                  className="flex h-9 w-full items-center gap-2 px-3 text-left text-sm text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
+                  className="flex h-9 w-full items-center gap-2 px-3 text-left text-xs text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
                   disabled={isPinning}
                   onClick={() => {
                     const { memo } = memoContextMenu;
@@ -1608,7 +1574,7 @@ export const MemoListPane = ({
                 </DropdownMenuItem>
               )}
               <DropdownMenuItem
-                className="flex h-9 w-full items-center gap-2 px-3 text-left text-sm text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
+                className="flex h-9 w-full items-center gap-2 px-3 text-left text-xs text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
                 disabled={isLocalMemoId(memoContextMenu.memo.id)}
                 onClick={() => void handleCopyContextMemoId()}
               >
@@ -1619,7 +1585,7 @@ export const MemoListPane = ({
               {view === "trash" ? (
                 <>
                   <DropdownMenuItem
-                    className="flex h-9 w-full items-center gap-2 px-3 text-left text-sm text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
+                    className="flex h-9 w-full items-center gap-2 px-3 text-left text-xs text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
                     onClick={() => {
                       const { memo } = memoContextMenu;
                       setMemoContextMenu(null);
@@ -1630,7 +1596,7 @@ export const MemoListPane = ({
                     {t("memoList.restoreMemo")}
                   </DropdownMenuItem>
                   <DropdownMenuItem
-                    className="flex h-9 w-full items-center gap-2 px-3 text-left text-sm text-rose-700 hover:bg-rose-50 cursor-pointer outline-none"
+                    className="flex h-9 w-full items-center gap-2 px-3 text-left text-xs text-rose-700 hover:bg-rose-50 cursor-pointer outline-none"
                     onClick={() => {
                       const { memo } = memoContextMenu;
                       setMemoContextMenu(null);
@@ -1645,18 +1611,18 @@ export const MemoListPane = ({
                 <>
                   <DropdownMenuSub>
                     <DropdownMenuSubTrigger
-                      className="flex h-9 w-full items-center gap-2 px-3 text-left text-sm text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
+                      className="flex h-9 w-full items-center gap-2 px-3 text-left text-xs text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
                       disabled={moveNotebookOptions.length === 0}
                     >
                       <Folder className="h-4 w-4" />
                       <span className="min-w-0 flex-1 truncate">{t("memoList.moveToNotebook")}</span>
                     </DropdownMenuSubTrigger>
-                    <DropdownMenuSubContent className="max-h-64 w-56 overflow-y-auto">
+                    <DropdownMenuSubContent collisionPadding={12} sticky="always" className="max-h-[min(16rem,var(--radix-dropdown-menu-content-available-height))] w-56 overflow-y-auto">
                       {moveNotebookOptions.map((option) => (
                         <DropdownMenuItem
                           key={option.id}
                           className={cn(
-                            "flex h-9 items-center gap-2 px-3 text-sm",
+                            "flex h-9 items-center gap-2 px-3 text-xs",
                             option.id === memoContextMenu.memo.notebookId ? "font-semibold text-slate-950" : "text-slate-700"
                           )}
                           style={{ paddingLeft: `${12 + option.depth * 14}px` }}
@@ -1673,45 +1639,75 @@ export const MemoListPane = ({
                       ))}
                     </DropdownMenuSubContent>
                   </DropdownMenuSub>
+                  {canCreateMemo && view !== "trash" && (
+                    <DropdownMenuItem
+                      className="flex h-9 w-full items-center gap-2 px-3 text-left text-xs text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
+                      disabled={isLocalMemoId(memoContextMenu.memo.id)}
+                      onClick={() => {
+                        const { memo } = memoContextMenu;
+                        setMemoContextMenu(null);
+                        onDuplicateMemo(memo);
+                      }}
+                    >
+                      <CopyPlus className="h-4 w-4 text-slate-500" />
+                      {t("editor.duplicate")}
+                    </DropdownMenuItem>
+                  )}
                   <DropdownMenuSeparator className="my-1 h-px bg-slate-100" />
                   <DropdownMenuItem
-                    className="flex h-9 w-full items-center gap-2 px-3 text-left text-sm text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
+                    className="flex h-9 w-full items-center gap-2 px-3 text-left text-xs text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
                     disabled={isLocalMemoId(memoContextMenu.memo.id)}
                     onClick={() => requestContextDocumentAction("share")}
                   >
-                    <Share2 className="h-4 w-4 text-slate-500" />
-                    {t(isLocalMemoId(memoContextMenu.memo.id) ? "sharing.afterSync" : "sharing.action")}
+                    {contextShareQuery.data?.share ? <Globe className="h-4 w-4 text-slate-950" /> : <Share2 className="h-4 w-4 text-slate-500" />}
+                    {t(isLocalMemoId(memoContextMenu.memo.id) ? "sharing.afterSync" : contextShareQuery.data?.share ? "sharing.manage" : "sharing.action")}
                   </DropdownMenuItem>
+                  {!isLocalMemoId(memoContextMenu.memo.id) && <MemoNotebookSites key={memoContextMenu.memo.id} memoId={memoContextMenu.memo.id} presentation="menu" />}
+                  {!memoContextMenu.memo.diagramKind && !memoContextMenu.memo.structuredTable && !memoContextMenu.memo.infographic && !memoContextMenu.memo.poster && !memoContextMenu.memo.whiteboard && (
+                    <IconTooltip
+                      side="right"
+                      contentClassName="z-[110] max-w-xs whitespace-normal"
+                      label={t("editor.copyToWeChatTooltip")}
+                    >
+                      <DropdownMenuItem
+                        className="flex h-9 w-full items-center gap-2 px-3 text-left text-xs text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
+                        onClick={() => void handleCopyContextMemoToWeChat()}
+                      >
+                        <ClipboardType className="h-4 w-4 text-slate-500" />
+                        {t("editor.copyToWeChat")}
+                      </DropdownMenuItem>
+                    </IconTooltip>
+                  )}
                   <DropdownMenuItem
-                    className="flex h-9 w-full items-center gap-2 px-3 text-left text-sm text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
+                    className="flex h-9 w-full items-center gap-2 px-3 text-left text-xs text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
                     onClick={() => requestContextDocumentAction("export-markdown")}
                   >
                     <FileDown className="h-4 w-4 text-slate-500" />
                     {t("editor.exportMarkdown")}
                   </DropdownMenuItem>
                   <DropdownMenuItem
-                    className="flex h-9 w-full items-center gap-2 px-3 text-left text-sm text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
+                    className="flex h-9 w-full items-center gap-2 px-3 text-left text-xs text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
                     onClick={() => requestContextDocumentAction("export-html")}
                   >
                     <FileCode2 className="h-4 w-4 text-slate-500" />
                     {t("editor.exportHtml")}
                   </DropdownMenuItem>
                   <DropdownMenuItem
-                    className="flex h-9 w-full items-center gap-2 px-3 text-left text-sm text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
+                    className="flex h-9 w-full items-center gap-2 px-3 text-left text-xs text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
                     onClick={() => requestContextDocumentAction("export-pdf")}
                   >
                     <Printer className="h-4 w-4 text-slate-500" />
                     {t("editor.exportPdf")}
                   </DropdownMenuItem>
                   <DropdownMenuItem
-                    className="flex h-9 w-full items-center gap-2 px-3 text-left text-sm text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
+                    className="flex h-9 w-full items-center gap-2 px-3 text-left text-xs text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
                     onClick={() => requestContextDocumentAction("share-image")}
                   >
                     <ImageIcon className="h-4 w-4 text-slate-500" />
                     {t("editor.imageShare.action")}
                   </DropdownMenuItem>
                   <DropdownMenuItem
-                    className="flex h-9 w-full items-center gap-2 px-3 text-left text-sm text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
+                    className="flex h-9 w-full items-center gap-2 px-3 text-left text-xs text-slate-700 hover:bg-slate-50 cursor-pointer outline-none"
                     onClick={() => requestContextDocumentAction("save-as-template")}
                   >
                     <Pencil className="h-4 w-4 text-slate-500" />
@@ -1719,7 +1715,7 @@ export const MemoListPane = ({
                   </DropdownMenuItem>
                   <DropdownMenuSeparator className="my-1 h-px bg-slate-100" />
                   <DropdownMenuItem
-                    className="flex h-9 w-full items-center gap-2 px-3 text-left text-sm text-rose-700 hover:bg-rose-50 cursor-pointer outline-none"
+                    className="flex h-9 w-full items-center gap-2 px-3 text-left text-xs text-rose-700 hover:bg-rose-50 cursor-pointer outline-none"
                     onClick={() => {
                       const { memo } = memoContextMenu;
                       setMemoContextMenu(null);
@@ -1743,6 +1739,14 @@ export const MemoListPane = ({
         </ClipboardCopyNotice>
       )}
 
+      {wechatCopyPending && <WeChatCopyProgress />}
+
+      {wechatCopyNotice && (
+        <ClipboardCopyNotice status={wechatCopyNotice}>
+          {wechatCopyNotice === "error" && wechatCopyError ? wechatCopyError : t(wechatCopyNotice === "copied" ? "editor.copiedToWeChatNotice" : "editor.copyToWeChatFailed")}
+        </ClipboardCopyNotice>
+      )}
+
       {selectionMode && (
         <MobileSelectionActionBar
           canDelete={selectedMemoIds.size > 0 && !isDeleting}
@@ -1762,6 +1766,8 @@ export const MemoListPane = ({
             canSelectMemos={canEnterSelectionMode}
             isSelectionMode={selectionMode}
             listDescription={listCountLabel}
+            showCompactDescription={showCompactDescription}
+            onCompactDescriptionChange={handleCompactDescriptionChange}
             listDensity={listDensity}
             listTitle={listTitle}
             sortMode={sortMode}
@@ -1778,10 +1784,6 @@ export const MemoListPane = ({
             onOpenAssets={() => {
               setMobileListActionsOpen(false);
               onOpenAssets();
-            }}
-            onOpenSettings={() => {
-              setMobileListActionsOpen(false);
-              onOpenSettings();
             }}
             onOpenTags={() => {
               setMobileListActionsOpen(false);

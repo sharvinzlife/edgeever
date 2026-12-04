@@ -21,11 +21,23 @@ import {
   Sigma,
   ChevronDown,
   ChevronUp,
+  FileCode2,
+  FileText,
+  Heading,
+  Palette,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { MEMO_EDITOR_TOOLBAR_COLLAPSED_CLASS_NAME } from "@/components/MemoEditorChromeDensity";
 import { MemoEditorToolbarDivider, MemoEditorToolbarRow } from "@/components/MemoEditorToolbarChrome";
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from "@/components/ui/select";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   EDITOR_HEADING_LEVELS,
@@ -40,10 +52,7 @@ import { CODE_BLOCK_LANGUAGES, getCodeBlockLanguageValue } from "@/lib/code-bloc
 import { EditorTableMenu } from "@/components/EditorTableMenu";
 import { wrapIndentedParagraphInList } from "@/lib/editor-shortcuts";
 import {
-  EDITOR_THEME_NAMES,
   MARKDOWN_THEME_PREFERENCES,
-  localizeStoredCustomThemeName,
-  useEditorTheme,
   useMarkdownTheme,
 } from "@/components/ThemeProvider";
 
@@ -52,22 +61,24 @@ const EditorToolbarButton = ({
   children,
   disabled = false,
   onClick,
+  shortcutLabel,
   title,
 }: {
   active?: boolean;
   children: ReactNode;
   disabled?: boolean;
   onClick: () => void;
+  shortcutLabel?: string | null;
   title: string;
 }) => (
   <Tooltip>
     <TooltipTrigger asChild>
       <button
         className={cn(
-          "flex h-8 w-8 shrink-0 items-center justify-center rounded-md border text-slate-700 transition disabled:pointer-events-none disabled:opacity-40",
+          "flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-slate-500 transition disabled:pointer-events-none disabled:opacity-40",
           active
-            ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-            : "border-transparent bg-transparent hover:border-slate-200 hover:bg-slate-50"
+            ? "bg-slate-200/80 text-slate-900"
+            : "bg-transparent hover:bg-slate-100 hover:text-slate-800"
         )}
         type="button"
         aria-label={title}
@@ -79,7 +90,16 @@ const EditorToolbarButton = ({
         {children}
       </button>
     </TooltipTrigger>
-    <TooltipContent>{title}</TooltipContent>
+    <TooltipContent side="bottom" className={shortcutLabel ? "flex items-center gap-2" : undefined}>
+      {shortcutLabel ? (
+        <>
+          <span>{title}</span>
+          <kbd className="rounded border border-current/25 bg-current/10 px-1.5 py-0.5 font-mono text-xs leading-none">
+            {shortcutLabel}
+          </kbd>
+        </>
+      ) : title}
+    </TooltipContent>
   </Tooltip>
 );
 
@@ -147,10 +167,20 @@ const toggleListAtSelection = (editor: Editor, listType: "bulletList" | "ordered
   }
 };
 
+export type EditorViewMode = "rich" | "markdown";
+
+const EDITOR_VIEW_MODES = [
+  { value: "rich", labelKey: "editorToolbar.richText", icon: FileText },
+  { value: "markdown", labelKey: "editorToolbar.markdown", icon: FileCode2 },
+] as const satisfies ReadonlyArray<{ value: EditorViewMode; labelKey: string; icon: typeof FileText }>;
+
 export const EditorToolbar = ({
   editor,
   readOnly,
   markdownMode = false,
+  editorView = "rich",
+  onEditorViewChange,
+  viewSwitchDisabled = false,
   onMarkdownModeChange,
   markdownModeShortcut,
   onPickAttachment,
@@ -162,6 +192,10 @@ export const EditorToolbar = ({
   editor: Editor | null;
   readOnly: boolean;
   markdownMode?: boolean;
+  editorView?: EditorViewMode;
+  onEditorViewChange?: (view: EditorViewMode) => void;
+  /** Trash and other hard locks. Reading protection must not disable the view switch. */
+  viewSwitchDisabled?: boolean;
   onMarkdownModeChange?: () => void;
   markdownModeShortcut?: ShortcutBinding;
   onPickAttachment?: () => void;
@@ -173,8 +207,6 @@ export const EditorToolbar = ({
 }) => {
   const { t } = useTranslation();
   const { markdownThemePreference, setMarkdownTheme } = useMarkdownTheme();
-  const { editorTheme, setEditorTheme, customEditorThemes } = useEditorTheme();
-  const namedEditorThemes = EDITOR_THEME_NAMES.filter((theme) => theme !== "custom");
   const controlsRef = useRef<HTMLDivElement>(null);
   const [expanded, setExpanded] = useState(readEditorToolbarExpandedPreference);
   const [hasOverflow, setHasOverflow] = useState(false);
@@ -198,6 +230,10 @@ export const EditorToolbar = ({
   const codeBlockLanguage = editorReady
     ? getCodeBlockLanguageValue(editor.getAttributes("codeBlock").language)
     : "plaintext";
+  const activeEditorView = onEditorViewChange ? editorView : markdownMode ? "markdown" : "rich";
+  const showFormattingTools = activeEditorView === "rich";
+  const nextEditorViewMode = EDITOR_VIEW_MODES[activeEditorView === "rich" ? 1 : 0];
+  const canCycleEditorView = Boolean(onEditorViewChange || onMarkdownModeChange);
 
   useEffect(() => {
     const controls = controlsRef.current;
@@ -293,7 +329,7 @@ export const EditorToolbar = ({
   return (
     <TooltipProvider delayDuration={0} skipDelayDuration={0}>
       <div
-        className="relative min-w-0 max-w-full border-t border-slate-100 bg-card"
+        className="relative min-w-0 max-w-full border-t border-[var(--workspace-divider)] bg-transparent"
         role="toolbar"
         aria-label={t("editorToolbar.toolbar")}
       >
@@ -305,39 +341,25 @@ export const EditorToolbar = ({
             !expanded && MEMO_EDITOR_TOOLBAR_COLLAPSED_CLASS_NAME
           )}
         >
-          {onMarkdownModeChange && (
+          {canCycleEditorView ? (
             <>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <button
-                    className={cn(
-                      "flex h-8 shrink-0 items-center rounded-md border px-2.5 text-xs font-medium transition-colors disabled:pointer-events-none disabled:opacity-40",
-                      markdownMode
-                        ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-                        : "border-slate-200/80 bg-card text-slate-700 hover:border-slate-300 hover:bg-slate-50"
-                    )}
-                    type="button"
-                    aria-label={markdownMode ? t("editorToolbar.richText") : t("editorToolbar.markdown")}
-                    aria-pressed={markdownMode}
-                    disabled={readOnly}
-                    onMouseDown={(event) => event.preventDefault()}
-                    onClick={onMarkdownModeChange}
-                  >
-                    {markdownMode ? t("editorToolbar.switchToRichText") : t("editorToolbar.switchToMarkdown")}
-                  </button>
-                </TooltipTrigger>
-                <TooltipContent side="bottom" className="flex items-center gap-2">
-                  <span>{markdownMode ? t("editorToolbar.richText") : t("editorToolbar.markdown")}</span>
-                  {markdownModeShortcutLabel && (
-                    <kbd className="rounded border border-border/20 bg-card/10 px-1.5 py-0.5 font-mono text-[10px] leading-none">
-                      {markdownModeShortcutLabel}
-                    </kbd>
-                  )}
-                </TooltipContent>
-              </Tooltip>
+              <EditorToolbarButton
+                title={t(nextEditorViewMode.labelKey)}
+                shortcutLabel={markdownModeShortcutLabel}
+                disabled={onEditorViewChange ? viewSwitchDisabled : readOnly}
+                onClick={() => {
+                  if (onEditorViewChange) {
+                    onEditorViewChange(nextEditorViewMode.value);
+                    return;
+                  }
+                  onMarkdownModeChange?.();
+                }}
+              >
+                <nextEditorViewMode.icon className="h-4 w-4" />
+              </EditorToolbarButton>
               <MemoEditorToolbarDivider className="hidden sm:block" />
             </>
-          )}
+          ) : null}
           {onPickAttachment && (
             <>
               <EditorToolbarButton
@@ -379,72 +401,68 @@ export const EditorToolbar = ({
               <MemoEditorToolbarDivider className="hidden sm:block" />
             </>
           )}
-          {markdownMode ? (
-            <Select
-              value={markdownThemePreference}
-              onValueChange={(value) => setMarkdownTheme(value as typeof markdownThemePreference)}
+          {showFormattingTools && onPickMathFormula && (
+            <EditorToolbarButton
+              title={t("editorToolbar.math")}
+              active={isActive("inlineMath") || isActive("blockMath")}
+              disabled={disabled}
+              onClick={onPickMathFormula}
             >
-              <SelectTrigger
-                aria-label={t("editorToolbar.markdownTheme")}
-                className="h-8 w-[11.5rem] shrink-0 whitespace-nowrap border-slate-200 bg-card text-xs text-slate-800 [&>span]:truncate [&>span]:whitespace-nowrap"
-              >
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent className="bg-card border border-slate-200 rounded-md py-1 shadow-md">
-                {MARKDOWN_THEME_PREFERENCES.map((theme) => (
-                  <SelectItem key={theme} value={theme}>
-                    {t(`settings.markdownThemes.${theme}`)}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          ) : (
+              <Sigma className="h-4 w-4" />
+            </EditorToolbarButton>
+          )}
+          <DropdownMenu>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <DropdownMenuTrigger asChild>
+                  <button
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-300"
+                    type="button"
+                    aria-label={markdownMode ? t("editorToolbar.markdownTheme") : t("editorToolbar.blockStyle")}
+                    onMouseDown={(event) => event.preventDefault()}
+                  >
+                    {markdownMode ? <Palette className="h-4 w-4" /> : <Heading className="h-4 w-4" />}
+                  </button>
+                </DropdownMenuTrigger>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">
+                {markdownMode ? t("editorToolbar.markdownTheme") : t("editorToolbar.blockStyle")}
+              </TooltipContent>
+            </Tooltip>
+            <DropdownMenuContent align="start" className="max-h-80 w-52 overflow-y-auto border border-slate-200 bg-card py-1 shadow-md">
+              {markdownMode ? (
+                <>
+                  <DropdownMenuLabel className="text-xs text-slate-500">{t("editorToolbar.markdownTheme")}</DropdownMenuLabel>
+                  <DropdownMenuRadioGroup
+                    value={markdownThemePreference}
+                    onValueChange={(value) => setMarkdownTheme(value as typeof markdownThemePreference)}
+                  >
+                    {MARKDOWN_THEME_PREFERENCES.map((theme) => (
+                      <DropdownMenuRadioItem key={theme} value={theme} className="text-xs leading-5">
+                        {t(`settings.markdownThemes.${theme}`)}
+                      </DropdownMenuRadioItem>
+                    ))}
+                  </DropdownMenuRadioGroup>
+                </>
+              ) : (
+                <>
+                  <DropdownMenuLabel className="text-xs text-slate-500">{t("editorToolbar.blockStyle")}</DropdownMenuLabel>
+                  <DropdownMenuRadioGroup value={blockValue} onValueChange={(value) => setBlock(value)}>
+                    <DropdownMenuRadioItem value="paragraph" className="text-xs leading-5" disabled={disabled}>
+                      {t("editorToolbar.paragraph")}
+                    </DropdownMenuRadioItem>
+                    {EDITOR_HEADING_LEVELS.map((level) => (
+                      <DropdownMenuRadioItem key={level} value={`heading-${level}`} className="text-xs leading-5" disabled={disabled}>
+                        {t(`editorToolbar.heading${level}`)}
+                      </DropdownMenuRadioItem>
+                    ))}
+                  </DropdownMenuRadioGroup>
+                </>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+          {showFormattingTools ? (
             <>
-          <Select
-            value={editorTheme}
-            onValueChange={(value) => setEditorTheme(value)}
-          >
-            <SelectTrigger
-              aria-label={t("editorToolbar.editorTheme")}
-              className="h-8 w-[6.5rem] shrink-0 whitespace-nowrap border-slate-200 bg-card text-xs text-slate-800 [&>span]:truncate [&>span]:whitespace-nowrap"
-            >
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent className="min-w-[10rem] bg-card border border-slate-200 rounded-md py-1 shadow-md">
-              {namedEditorThemes.map((theme) => (
-                <SelectItem key={theme} value={theme}>
-                  {t(`settings.editorThemes.${theme}`)}
-                </SelectItem>
-              ))}
-              {customEditorThemes.map((theme) => (
-                <SelectItem key={theme.id} value={theme.id}>
-                  {localizeStoredCustomThemeName(theme.name, {
-                    defaultName: t("settings.customEditorTheme.defaultName"),
-                    newName: (index) => t("settings.customEditorTheme.newName", { n: index }),
-                  })}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          <MemoEditorToolbarDivider className="hidden sm:block" />
-          <Select
-            value={blockValue}
-            disabled={disabled}
-            onValueChange={(value) => setBlock(value)}
-          >
-            <SelectTrigger className="h-8 w-20 shrink-0 whitespace-nowrap border-slate-200 bg-card text-xs text-slate-800 [&>span]:truncate [&>span]:whitespace-nowrap">
-              <SelectValue placeholder={t("editorToolbar.paragraph")} />
-            </SelectTrigger>
-            <SelectContent className="bg-card border border-slate-200 rounded-md py-1 shadow-md">
-              <SelectItem value="paragraph">{t("editorToolbar.paragraph")}</SelectItem>
-              {EDITOR_HEADING_LEVELS.map((level) => (
-                <SelectItem key={level} value={`heading-${level}`}>
-                  {t(`editorToolbar.heading${level}`)}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-
               <MemoEditorToolbarDivider className="hidden sm:block" />
           <EditorToolbarButton
             title={t("editorToolbar.undo")}
@@ -552,7 +570,7 @@ export const EditorToolbar = ({
               </SelectTrigger>
               <SelectContent className="bg-card border border-slate-200 rounded-md py-1 shadow-md">
                 {CODE_BLOCK_LANGUAGES.map((language) => (
-                  <SelectItem key={language.value} value={language.value}>
+                  <SelectItem key={language.value} value={language.value} className="text-xs leading-5">
                     {language.value === "plaintext" ? t("editorToolbar.plainText") : language.label}
                   </SelectItem>
                 ))}
@@ -567,16 +585,6 @@ export const EditorToolbar = ({
           >
             <ChartNoAxesCombined className="h-4 w-4" />
           </EditorToolbarButton>
-          {onPickMathFormula && (
-            <EditorToolbarButton
-              title={t("editorToolbar.math")}
-              active={isActive("inlineMath") || isActive("blockMath")}
-              disabled={disabled}
-              onClick={onPickMathFormula}
-            >
-              <Sigma className="h-4 w-4" />
-            </EditorToolbarButton>
-          )}
           <EditorToolbarButton
             title={t("editorToolbar.horizontalRule")}
             disabled={disabled}
@@ -586,14 +594,14 @@ export const EditorToolbar = ({
           </EditorToolbarButton>
           <EditorTableMenu editor={editor} readOnly={readOnly} />
             </>
-          )}
+          ) : null}
         </MemoEditorToolbarRow>
         {hasOverflow && (
           <div className="absolute right-3 top-2 z-20 flex h-8 items-center bg-gradient-to-l from-card via-card to-transparent pl-5 sm:right-4 sm:top-0.5">
             <Tooltip>
               <TooltipTrigger asChild>
                 <button
-                  className="flex h-8 w-8 items-center justify-center rounded-md border border-slate-200 bg-card text-slate-700 shadow-sm transition hover:border-slate-300 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/30"
+                  className="flex h-8 w-8 items-center justify-center rounded-md bg-card text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-300"
                   type="button"
                   aria-expanded={expanded}
                   aria-label={t(expanded ? "editorToolbar.showLess" : "editorToolbar.showMore")}

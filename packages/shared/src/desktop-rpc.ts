@@ -1,3 +1,4 @@
+import type { TableSyncBase } from "./table-sync";
 import type { MemoDetail, MemoSummary, MemoTemplate, Notebook, ResourceListItem, ResourceStorageSummary } from "./types";
 import type { TiptapDoc } from "./content";
 
@@ -18,6 +19,7 @@ export const DESKTOP_RPC_METHODS = [
   "sync.status",
   "sync.bootstrap.prepare",
   "sync.outbox.list",
+  "sync.outbox.rememberTable",
   "sync.outbox.ack",
   "sync.outbox.fail",
   "sync.outbox.retry",
@@ -29,6 +31,7 @@ export const DESKTOP_RPC_METHODS = [
   "notebook.create",
   "notebook.update",
   "notebook.delete",
+  "notebook.trash",
   "notebook.restore",
   "template.list",
   "template.cache",
@@ -36,6 +39,7 @@ export const DESKTOP_RPC_METHODS = [
   "template.update",
   "template.delete",
   "resource.list",
+  "resource.integrity",
   "resource.cache",
   "resource.delete",
   "tag.list",
@@ -50,6 +54,7 @@ export const DESKTOP_RPC_METHODS = [
   "memo.get",
   "memo.create",
   "memo.update",
+  "memo.updateGuarded",
   "memo.delete",
   "memo.restore",
   "memo.revisions",
@@ -65,7 +70,7 @@ export type DesktopMemoListParams = {
   q?: string;
   tag?: string;
   trash?: boolean;
-  sort?: "updated-desc" | "created-desc" | "title-asc";
+  sort?: "updated-desc" | "updated-asc" | "created-desc" | "created-asc" | "title-asc" | "title-desc";
   filter?: "all" | "pinned" | "tagged" | "untagged";
   limit?: number;
   offset?: number;
@@ -88,6 +93,7 @@ export type DesktopMemoUpdateParams = {
   contentJson: TiptapDoc;
   contentMarkdown?: string;
   tags: string[];
+  tableBase?: TableSyncBase;
 };
 
 export type DesktopRpcResponses = {
@@ -95,6 +101,7 @@ export type DesktopRpcResponses = {
   "notebook.create": { notebook: Notebook };
   "notebook.update": { notebook: Notebook };
   "notebook.delete": { ok: true };
+  "notebook.trash": { ok: true };
   "notebook.restore": { notebook: Notebook };
   "template.list": { templates: MemoTemplate[] };
   "template.cache": { template: MemoTemplate };
@@ -102,6 +109,7 @@ export type DesktopRpcResponses = {
   "template.update": { template: MemoTemplate };
   "template.delete": { ok: true };
   "resource.list": { resources: ResourceListItem[]; summary: ResourceStorageSummary };
+  "resource.integrity": { byteSize: number; sha256: string | null } | null;
   "resource.cache": { ok: true };
   "resource.delete": { ok: true };
   "tag.list": { tags: import("./types").TagSummary[] };
@@ -116,6 +124,7 @@ export type DesktopRpcResponses = {
   "memo.get": { memo: MemoDetail };
   "memo.create": { memo: MemoDetail };
   "memo.update": { memo: MemoDetail };
+  "memo.updateGuarded": { memo: MemoDetail };
   "memo.delete": { ok: true };
   "memo.restore": { memo: MemoDetail };
   "memo.revisions": { revisions: import("./types").MemoRevision[] };
@@ -124,6 +133,7 @@ export type DesktopRpcResponses = {
   "sync.status": { pending: number; syncing: number; conflict: number; error: number; cursor: number; syncIdentity: string | null; lastSyncedAt: string | null };
   "sync.bootstrap.prepare": { clearedSeedData: boolean; rebuiltMirror: boolean };
   "sync.outbox.list": { items: DesktopOutboxItem[] };
+  "sync.outbox.rememberTable": { remembered: boolean };
   "sync.outbox.ack": { ok: true; memo: MemoDetail | null; notebook: Notebook | null; template: MemoTemplate | null };
   "sync.outbox.fail": { ok: true };
   "sync.outbox.retry": { ok: true };
@@ -143,6 +153,7 @@ export type DesktopRpcParams = {
   "notebook.create": { name: string; parentId?: string | null };
   "notebook.update": { notebookId: string; name?: string; parentId?: string | null; sortOrder?: number };
   "notebook.delete": { notebookId: string };
+  "notebook.trash": { notebookId: string };
   "notebook.restore": { notebookId: string };
   "template.list": Record<string, never>;
   "template.cache": { template: MemoTemplate };
@@ -150,6 +161,7 @@ export type DesktopRpcParams = {
   "template.update": { templateId: string; name?: string; description?: string | null; title?: string | null; contentMarkdown?: string; tags?: string[] };
   "template.delete": { templateId: string };
   "resource.list": { limit?: number };
+  "resource.integrity": { resourceId: string };
   "resource.cache": { resource: import("./types").Resource };
   "resource.delete": { resourceId: string };
   "tag.list": Record<string, never>;
@@ -159,12 +171,23 @@ export type DesktopRpcParams = {
   "memo.deleteBatch": { memoIds: string[]; permanent?: boolean };
   "memo.emptyTrash": Record<string, never>;
   "memo.pinBatch": { memoIds: string[]; isPinned: boolean };
-  "memo.merge": { memoIds: string[]; notebookId?: string; title?: string };
+  "memo.merge": {
+    memoIds: string[];
+    notebookId?: string;
+    title?: string;
+    preparedContent?: {
+      sources: Array<Pick<MemoDetail, "id" | "revision" | "contentHash">>;
+      contentJson: TiptapDoc;
+      contentMarkdown: string;
+      contentText: string;
+    };
+  };
   "memo.list": DesktopMemoListParams;
   "memo.get": { memoId: string; includeDeleted?: boolean };
   "memo.create": DesktopMemoCreateParams;
   "memo.update": DesktopMemoUpdateParams;
-  "memo.delete": { memoId: string; permanent?: boolean };
+  "memo.updateGuarded": DesktopMemoUpdateParams & { expectedLocalSnapshot: Pick<MemoDetail, "revision" | "contentHash" | "title" | "tags" | "contentMarkdown" | "contentJson"> };
+  "memo.delete": { memoId: string; permanent?: boolean; cancelPendingCreate?: boolean };
   "memo.restore": { memoId: string };
   "memo.revisions": { memoId: string; limit?: number };
   "memo.restoreRevision": { memoId: string; revisionId: string };
@@ -172,6 +195,7 @@ export type DesktopRpcParams = {
   "sync.status": Record<string, never>;
   "sync.bootstrap.prepare": { reset?: boolean };
   "sync.outbox.list": { limit?: number; includeConflicts?: boolean };
+  "sync.outbox.rememberTable": { id: number; version: number; draft: Record<string, unknown> };
   "sync.outbox.ack": { id: number; version?: number; remoteMemo?: MemoDetail; remoteNotebook?: Notebook; remoteTemplate?: MemoTemplate };
   "sync.outbox.fail": { id: number; version?: number; error: string; errorCode?: string | null; conflict?: boolean; retryable?: boolean; nextAttemptAt?: string | null };
   "sync.outbox.retry": { id: number; version?: number };
@@ -199,7 +223,7 @@ export type DesktopRpcContractIsComplete =
 
 export type DesktopOutboxItem = {
   id: number;
-  kind: "memo.create" | "memo.update" | "memo.delete" | "memo.restore" | "memo.move" | "memo.deleteBatch" | "memo.emptyTrash" | "memo.pinBatch" | "memo.merge" | "notebook.create" | "notebook.update" | "notebook.delete" | "notebook.restore" | "template.create" | "template.update" | "template.delete" | "tag.rename" | "tag.delete";
+  kind: "memo.create" | "memo.update" | "memo.delete" | "memo.restore" | "memo.move" | "memo.deleteBatch" | "memo.emptyTrash" | "memo.pinBatch" | "memo.merge" | "notebook.create" | "notebook.update" | "notebook.delete" | "notebook.trash" | "notebook.restore" | "template.create" | "template.update" | "template.delete" | "tag.rename" | "tag.delete";
   entityId: string;
   payload: Record<string, unknown>;
   attemptCount: number;

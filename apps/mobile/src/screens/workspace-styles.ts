@@ -1,5 +1,5 @@
 import { StyleSheet } from "react-native";
-import { MEMO_CONTENT_STYLE } from "@edgeever/shared";
+import { MEMO_CONTENT_STYLE } from "@edgeever/shared/mobile-native";
 import { MOBILE_UI_METRICS } from "@edgeever/shared/mobile-ui";
 import { resolveMobileThemeStyles, type MobileResolvedTheme } from "../lib/mobile-theme";
 
@@ -583,6 +583,17 @@ const baseWorkspaceStyles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingTop: 12,
   },
+  memoGridList: {
+    paddingHorizontal: 6,
+  },
+  memoGridCellHalf: {
+    paddingHorizontal: 6,
+    width: "50%",
+  },
+  memoGridCellThird: {
+    paddingHorizontal: 6,
+    width: "33.333333%",
+  },
   memoList: {
     flex: 1,
   },
@@ -829,11 +840,11 @@ const baseWorkspaceStyles = StyleSheet.create({
     fontWeight: "400",
   },
   tag: {
-    backgroundColor: "#ecfdf5",
-    borderColor: "#a7f3d0",
+    backgroundColor: "#f1f5f9",
+    borderColor: "#e2e8f0",
     borderRadius: 3,
     borderWidth: 1,
-    color: "#047857",
+    color: "#0f172a",
     fontSize: 11,
     fontWeight: "600",
     overflow: "hidden",
@@ -1047,10 +1058,12 @@ const baseWorkspaceStyles = StyleSheet.create({
     padding: 14,
   },
   systemInfoRows: {
+    backgroundColor: "#ffffff",
     borderColor: "#e2e8f0",
     borderRadius: 8,
     borderWidth: 1,
-    overflow: "hidden",
+    gap: 12,
+    padding: 12,
   },
   systemInfoSection: {
     gap: 9,
@@ -1090,29 +1103,29 @@ const baseWorkspaceStyles = StyleSheet.create({
     lineHeight: 15,
   },
   systemInfoRow: {
-    borderBottomColor: "#e2e8f0",
-    borderBottomWidth: 1,
     flexDirection: "row",
-  },
-  systemInfoRowLast: {
-    borderBottomWidth: 0,
+    gap: 12,
   },
   systemInfoCell: {
     flex: 1,
-    gap: 3,
     minWidth: 0,
-    paddingHorizontal: 8,
-    paddingVertical: 9,
+    gap: 2,
   },
-  systemInfoCellDivider: {
-    borderRightColor: "#e2e8f0",
-    borderRightWidth: 1,
+  systemInfoWideCell: {
+    flex: 2,
+  },
+  systemInfoItemLabel: {
+    color: "#64748b",
+    fontSize: 12,
+    fontWeight: "500",
   },
   systemInfoListValue: {
     color: "#0f172a",
-    fontFamily: "monospace",
     fontSize: 12,
-    fontWeight: "700",
+    fontWeight: "400",
+  },
+  systemInfoMonoValue: {
+    fontFamily: "monospace",
   },
   panelLinkRow: {
     alignItems: "center",
@@ -1221,9 +1234,9 @@ const baseWorkspaceStyles = StyleSheet.create({
   },
   createMemoTitleInput: {
     color: "#0f172a",
-    fontSize: 28,
-    fontWeight: "800",
-    lineHeight: 34,
+    fontSize: 22,
+    fontWeight: "700",
+    lineHeight: 28,
     minHeight: 42,
     padding: 0,
   },
@@ -1539,6 +1552,73 @@ const baseWorkspaceStyles = StyleSheet.create({
     justifyContent: "center",
     width: 32,
   },
+  notebookCreateWrap: {
+    borderBottomColor: "#e2e8f0",
+    borderBottomWidth: 1,
+    paddingHorizontal: 16,
+  },
+  notebookCreateToggle: {
+    alignItems: "center",
+    flexDirection: "row",
+    gap: 8,
+    minHeight: 44,
+  },
+  notebookCreateToggleText: {
+    color: "#059669",
+    fontSize: 14,
+    fontWeight: "700",
+  },
+  notebookCreateForm: {
+    gap: 8,
+    paddingBottom: 12,
+  },
+  notebookCreateInput: {
+    borderColor: "#cbd5e1",
+    borderRadius: 8,
+    borderWidth: 1,
+    color: "#0f172a",
+    fontSize: 15,
+    minHeight: 42,
+    paddingHorizontal: 12,
+  },
+  notebookCreateParentRow: {
+    flexDirection: "row",
+    gap: 8,
+  },
+  notebookCreateParentChoice: {
+    borderColor: "#cbd5e1",
+    borderRadius: 7,
+    borderWidth: 1,
+    flex: 1,
+    justifyContent: "center",
+    minHeight: 36,
+    paddingHorizontal: 8,
+  },
+  notebookCreateParentChoiceActive: {
+    borderColor: "#059669",
+    backgroundColor: "#ecfdf5",
+  },
+  notebookCreateParentText: {
+    color: "#0f172a",
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  notebookCreateError: {
+    color: "#dc2626",
+    fontSize: 12,
+  },
+  notebookCreateSubmit: {
+    alignItems: "center",
+    backgroundColor: "#059669",
+    borderRadius: 8,
+    justifyContent: "center",
+    minHeight: 40,
+  },
+  notebookCreateSubmitText: {
+    color: "#ffffff",
+    fontSize: 14,
+    fontWeight: "700",
+  },
   notebookPickerSectionHeader: {
     alignItems: "center",
     flexDirection: "row",
@@ -1728,9 +1808,9 @@ const baseWorkspaceStyles = StyleSheet.create({
   },
   detailTitle: {
     color: "#0f172a",
-    fontSize: 24,
+    fontSize: 22,
     fontWeight: "700",
-    lineHeight: 30,
+    lineHeight: 28,
   },
   detailHeader: {
     alignItems: "center",
@@ -1880,52 +1960,46 @@ const baseWorkspaceStyles = StyleSheet.create({
     fontWeight: "600",
   },
   detailMetaRow: {
-    alignItems: "center",
-    flexDirection: "row",
-    gap: 8,
-    marginTop: 12,
+    alignItems: "stretch",
+    gap: 2,
+    marginTop: 6,
   },
   detailNotebookButton: {
     alignItems: "center",
     flexDirection: "row",
     gap: 4,
-    height: 32,
-    maxWidth: "46%",
+    minHeight: 28,
     paddingHorizontal: 8,
   },
   detailNotebookName: {
     color: "#64748b",
     flexShrink: 1,
-    fontSize: 14,
+    fontSize: 12,
   },
   detailTagsGroup: {
-    alignItems: "center",
-    flex: 1,
+    alignItems: "flex-start",
     flexDirection: "row",
-    gap: 8,
-    height: 32,
+    gap: 6,
+    minHeight: 26,
     paddingHorizontal: 8,
+    paddingVertical: 3,
   },
   detailTagsInline: {
     color: "#64748b",
     flex: 1,
-    fontSize: 14,
+    fontSize: 12,
+    lineHeight: 17,
+    minWidth: 0,
   },
   detailTagsPlaceholder: {
     color: "#94a3b8",
-  },
-  detailTimestamps: {
-    color: "#94a3b8",
-    fontSize: 12,
-    lineHeight: 18,
-    marginTop: 4,
   },
   detailDivider: {
     backgroundColor: "#e2e8f0",
     height: 1,
     marginHorizontal: -16,
-    marginTop: 16,
-    marginBottom: 18,
+    marginTop: 8,
+    marginBottom: 8,
   },
   detailEditFab: {
     alignItems: "center",
@@ -1949,18 +2023,41 @@ const baseWorkspaceStyles = StyleSheet.create({
     marginTop: 20,
   },
   noteSearchPanel: {
-    backgroundColor: "#f8fafc",
+    alignItems: "center",
+    backgroundColor: "#ffffff",
     borderColor: "#e2e8f0",
     borderRadius: 8,
     borderWidth: 1,
-    gap: 10,
-    marginTop: 14,
-    padding: 10,
+    flexDirection: "row",
+    gap: 2,
+    marginTop: 12,
+    minHeight: 40,
+    paddingLeft: 10,
+    paddingRight: 2,
+  },
+  noteSearchInput: {
+    color: "#0f172a",
+    flex: 1,
+    fontSize: 15,
+    minHeight: 36,
+    minWidth: 0,
+    paddingVertical: 0,
+  },
+  noteSearchIconButton: {
+    alignItems: "center",
+    flexShrink: 0,
+    height: 36,
+    justifyContent: "center",
+    width: 36,
   },
   noteSearchCount: {
     color: "#64748b",
+    flexShrink: 0,
     fontSize: 12,
-    fontWeight: "800",
+    fontVariant: ["tabular-nums"],
+    fontWeight: "700",
+    minWidth: 44,
+    textAlign: "right",
   },
   noteSearchCountEmpty: {
     color: "#b91c1c",
@@ -2263,11 +2360,23 @@ const baseWorkspaceStyles = StyleSheet.create({
   bottomNavItem: {
     alignItems: "center",
     gap: 4,
-    minHeight: MOBILE_UI_METRICS.minimumTouchTarget,
-    minWidth: 58,
+    justifyContent: "center",
+    minHeight: 48,
+    minWidth: 80,
+  },
+  bottomNavActiveIndicator: {
+    backgroundColor: "#10b981",
+    borderRadius: 2,
+    height: 3,
+    position: "absolute",
+    top: 0,
+    width: 20,
   },
   bottomNavIcon: {
     position: "relative",
+  },
+  bottomNavIconActive: {
+    color: "#10b981",
   },
   bottomNavBadge: {
     backgroundColor: "#10b981",
@@ -2287,6 +2396,7 @@ const baseWorkspaceStyles = StyleSheet.create({
   },
   bottomNavTextActive: {
     color: "#0f172a",
+    fontWeight: "800",
   },
   previewBackdrop: {
     alignItems: "center",

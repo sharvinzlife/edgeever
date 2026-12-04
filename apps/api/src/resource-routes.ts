@@ -1,6 +1,6 @@
-import { isPdfAttachment, resolvePlayableMediaMimeType, ResourceUpdateSchema, type MemoDetail, type Resource } from "@edgeever/shared";
+import { resolveResourceUploadMimeType, ResourceUpdateSchema, type MemoDetail, type Resource } from "@edgeever/shared";
 import { zValidator } from "@hono/zod-validator";
-import type { Hono } from "hono";
+import type { Context, Hono } from "hono";
 import { auditStatement } from "./audit";
 import type { AppContext, AppEnv, AuditActor } from "./api-context";
 import { AppError } from "./app-error";
@@ -8,10 +8,10 @@ import { parseByteRange, rangeNotSatisfiable } from "./byte-range";
 import { isoNow } from "./entity-utils";
 import { apiError, badRequest, notFound } from "./http-errors";
 import { resolveObjectStorage } from "./object-storage";
+import { getPendingResourceBlobRow } from "./pending-resource-service";
 import {
   SUPPORTED_IMAGE_MIME_TYPES,
-  contentDispositionAttachment,
-  contentDispositionInline,
+  createResourceBlobResponse,
   mapResource,
   mapResourceListItem,
   mapResourceStorageSummary,
@@ -21,7 +21,14 @@ import {
   type ResourceStatsRow,
 } from "./resource-service";
 import type { initiateResourceUpload as initiateResourceUploadService } from "./resource-upload-service";
-import { getAuditActor, getWorkspaceId, requireScopes } from "./request-auth";
+import { getAuditActor, getWorkspaceId, requireAnyScopes, requireScopes } from "./request-auth";
+import {
+  assertNotebookAccess,
+  memoNotebookAccessSql,
+  notebookAccessBinds,
+  resolveRequestNotebookAccess,
+  type NotebookAccess,
+} from "./token-notebook-access";
 import type { DatabaseAdapter } from "./storage-contract";
 
 type ResourceRouteDependencies = {
@@ -70,6 +77,7 @@ type ResourceRouteDependencies = {
     resourceId: string;
     expectedContentHash: string;
     filename: string;
+    preserveFilename?: boolean;
     mimeType: string;
     bytes: Uint8Array;
     actor: AuditActor;
@@ -89,12 +97,69 @@ export const registerResourceRoutes = (
   app: Hono<AppEnv>,
   dependencies: ResourceRouteDependencies,
 ) => {
+  // Resolves the memo guard for resource endpoints: the owning memo's
+  // notebook must be accessible with the requested mode.
+  const assertResourceMemoAccess = async (
+    context: AppContext,
+    memoId: string,
+    kind: "read" | "write",
+    notebookAccess: NotebookAccess,
+    action: string,
+  ) => {
+    if (!notebookAccess.restricted) return;
+    const memo = await context.env.storage.db.prepare(
+      `SELECT notebook_id FROM memos WHERE id = ? AND workspace_id = ?`,
+    ).bind(memoId, getWorkspaceId(context)).first<{ notebook_id: string }>();
+    if (memo) assertNotebookAccess(notebookAccess, kind, memo.notebook_id, action);
+  };
+
+  const assertResourceRowAccess = async (
+    context: AppContext,
+    resourceId: string,
+    kind: "read" | "write",
+    notebookAccess: NotebookAccess,
+    action: string,
+    includeDeleted = false,
+  ) => {
+    const resource = await dependencies.getResourceRow(
+      context.env.storage.db,
+      getWorkspaceId(context),
+      resourceId,
+      includeDeleted,
+    );
+    if (resource) {
+      await assertResourceMemoAccess(context, resource.memo_id, kind, notebookAccess, action);
+    }
+  };
+
+  const assertUploadMemoAccess = async (
+    context: AppContext,
+    uploadId: string,
+    notebookAccess: NotebookAccess,
+    action: string,
+  ) => {
+    if (!notebookAccess.restricted) return;
+    const upload = await context.env.storage.db.prepare(
+      `SELECT memo_id FROM resource_uploads WHERE id = ? AND workspace_id = ?`,
+    ).bind(uploadId, getWorkspaceId(context)).first<{ memo_id: string }>();
+    if (upload) {
+      await assertResourceMemoAccess(context, upload.memo_id, "write", notebookAccess, action);
+    }
+  };
+
   app.get("/api/v1/resources", async (context) => {
     const denied = requireScopes(context, "read:resources");
     if (denied) return denied;
 
     const limit = dependencies.clampNumber(Number(context.req.query("limit") ?? 500), 1, 500);
     const workspaceId = getWorkspaceId(context);
+    const notebookAccess = await resolveRequestNotebookAccess(context);
+    const accessFilter = notebookAccess.restricted
+      ? `AND ${memoNotebookAccessSql("m.notebook_id", notebookAccess, "read")}`
+      : "";
+    const accessBinds = notebookAccess.restricted
+      ? notebookAccessBinds(notebookAccess, "read")
+      : [];
     const [rows, stats] = await Promise.all([
       context.env.storage.db.prepare(
         `SELECT r.id, r.memo_id, r.original_memo_id, r.bucket_name, r.object_key, r.storage_config_id, r.kind,
@@ -103,10 +168,10 @@ export const registerResourceRoutes = (
                 m.is_deleted AS memo_is_deleted
          FROM resources r
          INNER JOIN memos m ON m.id = r.memo_id
-         WHERE m.workspace_id = ? AND r.is_deleted = 0
+         WHERE m.workspace_id = ? AND r.is_deleted = 0 ${accessFilter}
          ORDER BY r.created_at DESC
          LIMIT ?`,
-      ).bind(workspaceId, limit).all<ResourceListRow>(),
+      ).bind(workspaceId, ...accessBinds, limit).all<ResourceListRow>(),
       context.env.storage.db.prepare(
         `SELECT COUNT(*) AS total_count,
                 COALESCE(SUM(byte_size), 0) AS total_bytes,
@@ -114,8 +179,8 @@ export const registerResourceRoutes = (
                 COALESCE(SUM(CASE WHEN kind = 'attachment' THEN 1 ELSE 0 END), 0) AS attachment_count
          FROM resources r
          INNER JOIN memos m ON m.id = r.memo_id
-         WHERE m.workspace_id = ? AND r.is_deleted = 0`,
-      ).bind(workspaceId).first<ResourceStatsRow>(),
+         WHERE m.workspace_id = ? AND r.is_deleted = 0 ${accessFilter}`,
+      ).bind(workspaceId, ...accessBinds).first<ResourceStatsRow>(),
     ]);
 
     return context.json({
@@ -125,7 +190,7 @@ export const registerResourceRoutes = (
   });
 
   app.post("/api/v1/memos/:id/resources", async (context) => {
-    const denied = requireScopes(context, "write:resources");
+    const denied = requireAnyScopes(context, ["write:memos"], ["write:resources"]);
     if (denied) return denied;
 
     const declaredRequestBytes = Number(context.req.header("Content-Length"));
@@ -148,6 +213,17 @@ export const registerResourceRoutes = (
       memoId,
     );
     if (!memo) return notFound(context, "Memo not found");
+    try {
+      await assertResourceMemoAccess(
+        context,
+        memoId,
+        "write",
+        await resolveRequestNotebookAccess(context),
+        "upload a resource to this memo",
+      );
+    } catch (error) {
+      return appErrorResponse(context, error);
+    }
 
     const form = await context.req.raw.formData();
     const file = form.get("file");
@@ -166,7 +242,7 @@ export const registerResourceRoutes = (
     const input = {
       memoId,
       filename: file.name,
-      mimeType: file.type || "application/octet-stream",
+      mimeType: resolveResourceUploadMimeType(file.name, file.type),
       bytes: new Uint8Array(await file.arrayBuffer()),
       actor: getAuditActor(context),
     };
@@ -183,7 +259,7 @@ export const registerResourceRoutes = (
   });
 
   app.post("/api/v1/memos/:id/resource-uploads", async (context) => {
-    const denied = requireScopes(context, "write:resources");
+    const denied = requireAnyScopes(context, ["write:memos"], ["write:resources"]);
     if (denied) return denied;
 
     const memoId = context.req.param("id");
@@ -193,6 +269,17 @@ export const registerResourceRoutes = (
       memoId,
     );
     if (!memo) return notFound(context, "Memo not found");
+    try {
+      await assertResourceMemoAccess(
+        context,
+        memoId,
+        "write",
+        await resolveRequestNotebookAccess(context),
+        "start a resource upload for this memo",
+      );
+    } catch (error) {
+      return appErrorResponse(context, error);
+    }
 
     const payload = await context.req.json().catch(() => null) as Record<string, unknown> | null;
     const filename = typeof payload?.filename === "string" ? payload.filename : "";
@@ -218,8 +305,19 @@ export const registerResourceRoutes = (
   });
 
   app.put("/api/v1/resource-uploads/:id/parts/:partNumber", async (context) => {
-    const denied = requireScopes(context, "write:resources");
+    const denied = requireAnyScopes(context, ["write:memos"], ["write:resources"]);
     if (denied) return denied;
+
+    try {
+      await assertUploadMemoAccess(
+        context,
+        context.req.param("id"),
+        await resolveRequestNotebookAccess(context),
+        "upload a resource part for this memo",
+      );
+    } catch (error) {
+      return appErrorResponse(context, error);
+    }
 
     const body = context.req.raw.body;
     const byteSize = Number(context.req.header("Content-Length"));
@@ -246,9 +344,15 @@ export const registerResourceRoutes = (
   });
 
   app.post("/api/v1/resource-uploads/:id/complete", async (context) => {
-    const denied = requireScopes(context, "write:resources");
+    const denied = requireAnyScopes(context, ["write:memos"], ["write:resources"]);
     if (denied) return denied;
     try {
+      await assertUploadMemoAccess(
+        context,
+        context.req.param("id"),
+        await resolveRequestNotebookAccess(context),
+        "complete a resource upload for this memo",
+      );
       const resource = await dependencies.completeResourceUpload(
         context,
         context.req.param("id"),
@@ -261,14 +365,50 @@ export const registerResourceRoutes = (
   });
 
   app.delete("/api/v1/resource-uploads/:id", async (context) => {
-    const denied = requireScopes(context, "write:resources");
+    const denied = requireAnyScopes(context, ["write:memos"], ["write:resources"]);
     if (denied) return denied;
     try {
+      await assertUploadMemoAccess(
+        context,
+        context.req.param("id"),
+        await resolveRequestNotebookAccess(context),
+        "abort a resource upload for this memo",
+      );
       await dependencies.abortResourceUpload(context, context.req.param("id"));
       return context.json({ ok: true });
     } catch (error) {
       return appErrorResponse(context, error);
     }
+  });
+
+  app.get("/api/v1/resources/:id/metadata", async (context) => {
+    const denied = requireScopes(context, "read:resources");
+    if (denied) return denied;
+    const resource = await dependencies.getResourceRow(
+      context.env.storage.db, getWorkspaceId(context), context.req.param("id"),
+    ) ?? await getPendingResourceBlobRow(context.env.storage.db, getWorkspaceId(context), context.req.param("id"));
+    if (!resource) return apiError(context, "resource_not_found", "Resource not found", 404);
+    // Metadata exposes the same owning-notebook boundary as the blob itself:
+    // a notebook-restricted token must not learn the existence/size of a
+    // resource outside its whitelist. Reuse the owning-memo read guard on the
+    // row already fetched (no second resource lookup). Pending (unbound)
+    // resources have no memo/notebook owner and stay workspace-readable,
+    // exactly as for /blob.
+    try {
+      if ("memo_id" in resource) {
+        await assertResourceMemoAccess(
+          context,
+          resource.memo_id,
+          "read",
+          await resolveRequestNotebookAccess(context),
+          "read this resource's metadata",
+        );
+      }
+    } catch (error) {
+      return appErrorResponse(context, error);
+    }
+    context.header("Cache-Control", "no-store");
+    return context.json({ byteSize: resource.byte_size, updatedAt: "updated_at" in resource ? resource.updated_at : null });
   });
 
   app.get("/api/v1/resources/:id/blob", async (context) => {
@@ -279,8 +419,25 @@ export const registerResourceRoutes = (
       context.env.storage.db,
       getWorkspaceId(context),
       context.req.param("id"),
+    ) ?? await getPendingResourceBlobRow(
+      // An uploaded file not yet bound to a memo is readable by its workspace
+      // at the same URL it keeps after binding.
+      context.env.storage.db,
+      getWorkspaceId(context),
+      context.req.param("id"),
     );
     if (!resource) return notFound(context, "Resource not found");
+    try {
+      await assertResourceRowAccess(
+        context,
+        resource.id,
+        "read",
+        await resolveRequestNotebookAccess(context),
+        "read this resource",
+      );
+    } catch (error) {
+      return appErrorResponse(context, error);
+    }
 
     const byteRange = parseByteRange(context.req.header("Range"), resource.byte_size);
     if (byteRange.kind === "invalid") return rangeNotSatisfiable(resource.byte_size);
@@ -292,38 +449,20 @@ export const registerResourceRoutes = (
     );
     if (!object) return notFound(context, "Resource object not found");
 
-    const headers = new Headers();
-    object.writeHttpMetadata(headers);
-    const playableMimeType = resolvePlayableMediaMimeType(resource.mime_type, resource.filename);
-    headers.set(
-      "Content-Type",
-      isPdfAttachment(resource.mime_type, resource.filename)
-        ? "application/pdf"
-        : playableMimeType ?? resource.mime_type ?? headers.get("Content-Type") ?? "application/octet-stream",
-    );
-    headers.set("Cache-Control", headers.get("Cache-Control") ?? "private, max-age=3600");
-    headers.set("Accept-Ranges", "bytes");
-    if (byteRange.kind === "range") {
-      const length = object.range?.length ?? byteRange.range.length;
-      headers.set("Content-Length", String(length));
-      headers.set(
-        "Content-Range",
-        `bytes ${byteRange.range.offset}-${byteRange.range.offset + length - 1}/${resource.byte_size}`,
-      );
-    } else {
-      headers.set("Content-Length", String(resource.byte_size));
-    }
-    headers.set(
-      "Content-Disposition",
-      resource.kind === "image" || isPdfAttachment(resource.mime_type, resource.filename) || playableMimeType
-        ? contentDispositionInline(resource.filename)
-        : contentDispositionAttachment(resource.filename),
-    );
-    headers.set("X-Content-Type-Options", "nosniff");
-    return new Response(object.body, { headers, status: byteRange.kind === "range" ? 206 : 200 });
+    return createResourceBlobResponse(resource, object, byteRange, {
+      defaultCacheControl: "private, max-age=3600",
+    });
   });
 
-  app.put("/api/v1/resources/:id/blob", async (context) => {
+  app.get("/api/v1/resources/writeback-capabilities", context => {
+    const denied = requireScopes(context, "write:resources");
+    if (denied) return denied;
+    context.header("Cache-Control", "no-store");
+    return context.json({ preserveFilename: true });
+  });
+
+  const replaceBlob = (preserveFilename = false) => async (context: Context<AppEnv, "/api/v1/resources/:id/blob" | "/api/v1/resources/:id/blob/writeback">) => {
+    if (preserveFilename) context.header("X-EdgeEver-Writeback", "preserve-filename");
     const denied = requireScopes(context, "write:resources");
     if (denied) return denied;
 
@@ -343,6 +482,17 @@ export const registerResourceRoutes = (
     if (!(file instanceof File) || typeof expectedContentHash !== "string" || !expectedContentHash.trim()) {
       return badRequest(context, "file and expectedContentHash are required.");
     }
+    try {
+      await assertResourceRowAccess(
+        context,
+        context.req.param("id"),
+        "write",
+        await resolveRequestNotebookAccess(context),
+        "replace this resource",
+      );
+    } catch (error) {
+      return appErrorResponse(context, error);
+    }
     if (file.size > MAX_LEGACY_RESOURCE_UPLOAD_BYTES) {
       return apiError(context, "upload_too_large", "Resource replacements must be at most 100 MiB.", 413);
     }
@@ -352,6 +502,7 @@ export const registerResourceRoutes = (
         resourceId: context.req.param("id"),
         expectedContentHash,
         filename: typeof declaredFilename === "string" && declaredFilename.trim() ? declaredFilename : file.name,
+        preserveFilename: preserveFilename || form.get("preserveFilename") === "true",
         mimeType: typeof declaredMimeType === "string" && declaredMimeType.trim()
           ? declaredMimeType
           : file.type || "application/octet-stream",
@@ -362,7 +513,9 @@ export const registerResourceRoutes = (
     } catch (error) {
       return appErrorResponse(context, error);
     }
-  });
+  };
+  app.put("/api/v1/resources/:id/blob", replaceBlob());
+  app.put("/api/v1/resources/:id/blob/writeback", replaceBlob(true));
 
   app.patch(
     "/api/v1/resources/:id",
@@ -379,6 +532,17 @@ export const registerResourceRoutes = (
         resourceId,
       );
       if (!resource) return notFound(context, "Resource not found");
+      try {
+        await assertResourceRowAccess(
+          context,
+          resourceId,
+          "write",
+          await resolveRequestNotebookAccess(context),
+          "rename this resource",
+        );
+      } catch (error) {
+        return appErrorResponse(context, error);
+      }
 
       const filename = normalizeFilename(context.req.valid("json").filename);
       if (!filename) return badRequest(context, "Resource filename is required.");
@@ -418,6 +582,18 @@ export const registerResourceRoutes = (
       true,
     );
     if (!resource) return notFound(context, "Resource not found");
+    try {
+      await assertResourceRowAccess(
+        context,
+        resourceId,
+        "write",
+        await resolveRequestNotebookAccess(context),
+        "delete this resource",
+        true,
+      );
+    } catch (error) {
+      return appErrorResponse(context, error);
+    }
 
     const source = await resolveObjectStorage(context.env, resource.storage_config_id);
     await source.store.delete(resource.object_key);

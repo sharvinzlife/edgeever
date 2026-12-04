@@ -1,62 +1,74 @@
-import { collectMemoLinkIds, isPdfAttachment, MemoShareUpdateSchema, PublicShareUnlockSchema, resolveMemoContentDoc, resolvePlayableMediaMimeType, type MemoShare, type PublicMemoShare, type TiptapDoc } from "@edgeever/shared";
+import { hydrateSharedMemo } from "./table-memo-storage";
+import { accountNoteProseFromRow, collectMemoLinkIds, MemoShareUpdateSchema, NoteBodyFontUpdateSchema, NoteProseUpdateSchema, parsePublishedNoteBodyFont, publicNoteProseFromAccount, PublicShareUnlockSchema, resolveMemoContentDoc, sanitizeNoteProseCss, type AccountNoteProse, type ManagedMemoShare, type MemoShare, type NoteProseAccountRow, type PublicMemoShare, type TiptapDoc } from "@edgeever/shared";
 import { zValidator } from "@hono/zod-validator";
-import type { Hono } from "hono";
-import { getCookie, setCookie } from "hono/cookie";
-import type { AppContext, AppEnv } from "./api-context";
+import type { Context, Hono } from "hono";
+import type { AppContext, AppEnv, Bindings } from "./api-context";
 import { audit } from "./audit";
-import { authenticateRequest } from "./auth-service";
 import { hashPassword, randomToken, verifyPassword } from "./auth-crypto";
 import { parseByteRange, rangeNotSatisfiable } from "./byte-range";
+import { isDemoModeEnabled } from "./demo-mode";
 import { createId, isoNow, parseJsonArray } from "./entity-utils";
-import { apiError, notFound } from "./http-errors";
 import { getCachedPreview, previewCacheKey, putCachedPreview } from "./image-preview-contract";
+import { apiError, notFound } from "./http-errors";
+import { isMemoShareExpired, recordMemoShareView } from "./memo-share-access";
 import { restoreMemosRecord } from "./memo-service";
 import { resolveObjectStorage } from "./object-storage";
 import { getAuditActor, getWorkspaceId, requireScopes, requireUser } from "./request-auth";
-import { contentDispositionAttachment, contentDispositionInline } from "./resource-service";
+import { createResourceBlobResponse } from "./resource-service";
 import {
-  createShareAccessCookieValue,
   isShareUnlockBlocked,
-  isValidShareAccessCookieValue,
   nextShareUnlockFailure,
-  SHARE_ACCESS_COOKIE,
-  SHARE_ACCESS_MAX_AGE_SECONDS,
 } from "./share-access";
+import { allowPasswordProtectedShare, setShareAccessCookie, shareAccessCookiePath } from "./share-http-access";
+import { encryptSharePassword, readSharePassword } from "./share-password-encryption";
+import { resolveMemoShareToken } from "./share-page";
 import { generateSharePassword } from "./share-password";
 
 const SHARE_TOKEN_BYTES = 32;
-const SHARE_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+
+// The raster types a `og:image` preview is allowed to front for; anything else
+// (SVG, HTML, PDF) answers like an unknown resource.
+const PREVIEWABLE_MIME_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif", "image/avif"]);
 
 type MemoShareRow = {
+  password_encrypted?: string | null;
   memo_id: string;
   token: string;
+  slug?: string | null;
   created_at: string;
   updated_at: string;
   password_hash: string | null;
+  show_updated_at?: number | null;
+  show_branding?: number | null;
+  expires_at?: string | null;
+  view_count?: number | null;
+  last_viewed_at?: string | null;
+};
+type ManagedMemoShareRow = MemoShareRow & {
+  title: string | null;
+  notebook_id: string;
+  notebook_name: string | null;
 };
 type PublicMemoShareRow = {
   workspace_id: string;
+  memo_id: string;
+  content_text: string;
+  shared_table_revision?: number | null;
   title: string | null;
   content_json: string;
   content_markdown: string;
   tags_json: string;
   updated_at: string;
   password_hash: string | null;
-};
-// An authenticated resolve of a share token to its note. Deliberately carries
-// content_json (no authenticated route exposes the Tiptap doc otherwise) and a
-// passwordProtected boolean rather than the hash.
-type ResolvedShareRow = {
-  memo_id: string;
-  title: string | null;
-  content_json: string;
-  tags_json: string;
-  updated_at: string;
-  password_hash: string | null;
-};
+  expires_at: string | null;
+  show_updated_at?: number | null;
+  show_branding?: number | null;
+  note_body_font: string | null;
+} & NoteProseAccountRow;
 type ShareGateRow = {
   workspace_id: string;
   password_hash: string | null;
+  expires_at: string | null;
   unlock_failed_count: number;
   unlock_window_started_at: string | null;
   unlock_blocked_until: string | null;
@@ -69,37 +81,43 @@ type SharedResourceRow = {
   mime_type: string | null;
   filename: string | null;
   byte_size: number;
+  updated_at: string;
   workspace_id: string;
+  password_hash: string | null;
+  expires_at: string | null;
+};
+// An authenticated resolve of a share token to its note, for API-token callers.
+// Deliberately carries content_json (no authenticated route exposes the Tiptap
+// doc otherwise) and a passwordProtected boolean rather than the hash.
+type ResolvedShareRow = {
+  memo_id: string;
+  title: string | null;
+  content_json: string;
+  tags_json: string;
+  updated_at: string;
   password_hash: string | null;
 };
 
 const mapMemoShare = (row: MemoShareRow, password?: string): MemoShare => ({
   memoId: row.memo_id,
   token: row.token,
+  slug: row.slug ?? null,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
   passwordProtected: Boolean(row.password_hash),
+  showUpdatedAt: row.show_updated_at !== 0,
+  showBranding: row.show_branding !== 0,
+  expiresAt: row.expires_at ?? null,
+  expired: isMemoShareExpired(row.expires_at),
+  viewCount: row.view_count ?? 0,
+  lastViewedAt: row.last_viewed_at ?? null,
   ...(password ? { password } : {}),
 });
 
-const contentDisposition = (kind: SharedResourceRow["kind"], mimeType: string | null, filename: string | null) => {
-  const inline = kind === "image" || isPdfAttachment(mimeType, filename) || Boolean(resolvePlayableMediaMimeType(mimeType, filename));
-  return inline ? contentDispositionInline(filename) : contentDispositionAttachment(filename);
-};
+const resolveShareToken = (c: AppContext, value: string) => resolveMemoShareToken(c.env.storage.db, value);
 
-// The cache and crawler headers every public-share resource response carries.
-// Applied last so object metadata cannot overwrite them.
-const withPreviewHeaders = (headers: Headers) => {
-  headers.set("Cache-Control", "private, no-store");
-  headers.set("X-Robots-Tag", "noindex, nofollow, noarchive");
-  headers.set("X-Content-Type-Options", "nosniff");
-  return headers;
-};
-
-const normalizeShareToken = (value: string) => {
-  const token = value.trim();
-  return SHARE_TOKEN_PATTERN.test(token) ? token : null;
-};
+const shareSlugTaken = (c: AppContext) =>
+  apiError(c, "share_slug_taken", "This share address is already in use", 409);
 
 const sharePasswordRequired = (c: AppContext) =>
   apiError(c, "share_password_required", "Password required to view this shared note", 403);
@@ -110,76 +128,141 @@ const sharePasswordInvalid = (c: AppContext) =>
 const shareUnlockRateLimited = (c: AppContext) =>
   apiError(c, "share_unlock_rate_limited", "Too many share password attempts. Try again later.", 429);
 
-const shareAccessCookiePath = (token: string) => `/api/public/shares/${encodeURIComponent(token)}`;
-
-const setShareAccessCookie = async (c: AppContext, token: string, passwordHash: string) => {
-  const value = await createShareAccessCookieValue(passwordHash, token);
-  setCookie(c, SHARE_ACCESS_COOKIE, value, {
-    httpOnly: true,
-    secure: new URL(c.req.url).protocol === "https:",
-    sameSite: "Lax",
-    path: shareAccessCookiePath(token),
-    maxAge: SHARE_ACCESS_MAX_AGE_SECONDS,
-  });
+// Distinct from 404 so the page can say the link expired; it reveals nothing about the note.
+const shareExpired = (c: AppContext) => {
+  c.header("Cache-Control", "private, no-store");
+  c.header("X-Robots-Tag", "noindex, nofollow, noarchive");
+  return apiError(c, "share_expired", "This shared link has expired", 410);
 };
 
-const hasShareAccessCookie = async (c: AppContext, token: string, passwordHash: string) =>
-  isValidShareAccessCookieValue(getCookie(c, SHARE_ACCESS_COOKIE), passwordHash, token);
+// One answer for a malformed, unknown, other-workspace or trashed note, so the
+// authenticated routes cannot be used to probe for tokens or notes.
+const shareNotFound = (c: AppContext) => notFound(c, "Shared note not found");
 
-const isShareOwner = async (c: AppContext, workspaceId: string) => {
-  const auth = await authenticateRequest(c, false);
-  return auth?.workspaceId === workspaceId;
+const shareResourceNotFound = (c: AppContext) => notFound(c, "Shared resource not found");
+
+/**
+ * The resource a public link may serve, after the share's own gate: the row must
+ * belong to a live note of this token, the share must not be expired, and a
+ * password-protected share must have been unlocked. `/blob` and `/preview` both
+ * go through here, so the derivative fails closed exactly like the original.
+ */
+const loadSharedResource = async (
+  c: Context<AppEnv, "/api/public/shares/:token/resources/:resourceId/blob" | "/api/public/shares/:token/resources/:resourceId/preview">,
+  missing: (c: AppContext) => Response,
+) => {
+  const token = await resolveShareToken(c, c.req.param("token"));
+  if (!token) return missing(c);
+
+  const resource = await c.env.storage.db.prepare(
+    `SELECT r.object_key, r.storage_config_id, r.kind, r.mime_type, r.filename, r.byte_size,
+            r.updated_at, ms.workspace_id, ms.password_hash, ms.expires_at
+     FROM memo_shares ms
+     INNER JOIN memos m ON m.id = ms.memo_id AND m.workspace_id = ms.workspace_id
+     INNER JOIN resources r ON r.memo_id = m.id
+     WHERE ms.token = ? AND r.id = ? AND m.is_deleted = 0 AND r.is_deleted = 0
+     LIMIT 1`
+  ).bind(token, c.req.param("resourceId")).first<SharedResourceRow>();
+  if (!resource) return missing(c);
+  if (isMemoShareExpired(resource.expires_at)) return shareExpired(c);
+  if (resource.password_hash && !(await allowPasswordProtectedShare(c, token, resource.password_hash))) {
+    return sharePasswordRequired(c);
+  }
+  return resource;
 };
-
-const allowPasswordProtectedShare = async (
-  c: AppContext,
-  token: string,
-  workspaceId: string,
-  passwordHash: string,
-) => hasShareAccessCookie(c, token, passwordHash) || isShareOwner(c, workspaceId);
 
 const loadShareGate = async (c: AppContext, token: string) =>
   c.env.storage.db.prepare(
-    `SELECT ms.workspace_id, ms.password_hash, ms.unlock_failed_count, ms.unlock_window_started_at, ms.unlock_blocked_until
+    `SELECT ms.workspace_id, ms.password_hash, ms.expires_at, ms.unlock_failed_count, ms.unlock_window_started_at, ms.unlock_blocked_until
      FROM memo_shares ms
      INNER JOIN memos m ON m.id = ms.memo_id AND m.workspace_id = ms.workspace_id
      WHERE ms.token = ? AND m.is_deleted = 0
      LIMIT 1`
   ).bind(token).first<ShareGateRow>();
 
-const selectMemoShareSql = `SELECT memo_id, token, created_at, updated_at, password_hash
+const selectMemoShareSql = `SELECT memo_id, token, slug, created_at, updated_at, password_hash, password_encrypted, show_updated_at, show_branding,
+         expires_at, view_count, last_viewed_at
   FROM memo_shares WHERE memo_id = ? AND workspace_id = ?`;
+
+const NOTE_PROSE_COLUMNS = `note_prose_font_size, note_prose_line_height, note_prose_palette, note_prose_custom_css, note_prose_custom_colors`;
+
+const presentAccountNoteProse = (row: NoteProseAccountRow | null): AccountNoteProse => {
+  const account = accountNoteProseFromRow(row);
+  return {
+    ...account,
+    customCss: account.customCss === null ? null : sanitizeNoteProseCss(account.customCss),
+  };
+};
+
+const loadAccountNoteProse = async (c: AppContext, actorId: string) => {
+  const row = await c.env.storage.db.prepare(
+    `SELECT ${NOTE_PROSE_COLUMNS} FROM users WHERE id = ?`
+  ).bind(actorId).first<NoteProseAccountRow>();
+  return row ? presentAccountNoteProse(row) : null;
+};
+
+/** The caller must authorize the resource against its live share scope first. */
+export const serveSharedResource = async (c: AppContext, resource: SharedResourceRow) => {
+  const byteRange = parseByteRange(c.req.header("Range"), resource.byte_size);
+  if (byteRange.kind === "invalid") {
+    const response = rangeNotSatisfiable(resource.byte_size);
+    response.headers.set("Cache-Control", "private, no-store");
+    response.headers.set("X-Robots-Tag", "noindex, nofollow, noarchive");
+    return response;
+  }
+
+  const source = await resolveObjectStorage(c.env, resource.storage_config_id);
+  const object = await source.store.get(
+    resource.object_key,
+    byteRange.kind === "range" ? { range: byteRange.range } : undefined,
+  );
+  if (!object) return notFound(c, "Shared resource not found");
+
+  return createResourceBlobResponse(resource, object, byteRange, {
+    extraHeaders: {
+      "Cache-Control": "private, no-store",
+      "X-Robots-Tag": "noindex, nofollow, noarchive",
+    },
+  });
+};
 
 export const registerPublicShareRoutes = (app: Hono<AppEnv>) => {
   app.get("/api/public/shares/:token", async (c) => {
-    const token = normalizeShareToken(c.req.param("token"));
+    const token = await resolveShareToken(c, c.req.param("token"));
     if (!token) return notFound(c, "Shared note not found");
 
     const row = await c.env.storage.db.prepare(
-      `SELECT ms.workspace_id, m.title, mc.content_json, mc.content_markdown, m.tags_json, m.updated_at, ms.password_hash
+      `SELECT ms.workspace_id, m.id AS memo_id, m.title, mc.content_json, mc.content_markdown, mc.content_text, mc.shared_table_revision, m.tags_json, m.updated_at, ms.password_hash, ms.expires_at, ms.show_updated_at, ms.show_branding,
+              u.note_body_font, u.note_prose_font_size, u.note_prose_line_height, u.note_prose_palette,
+              u.note_prose_custom_css, u.note_prose_custom_colors
        FROM memo_shares ms
        INNER JOIN memos m ON m.id = ms.memo_id AND m.workspace_id = ms.workspace_id
-       INNER JOIN memo_contents mc ON mc.memo_id = m.id
+       INNER JOIN memo_contents_for_read mc ON mc.memo_id = m.id
+       LEFT JOIN users u ON u.id = ms.created_by
        WHERE ms.token = ? AND m.is_deleted = 0
        LIMIT 1`
     ).bind(token).first<PublicMemoShareRow>();
     if (!row) return notFound(c, "Shared note not found");
-    if (row.password_hash && !(await allowPasswordProtectedShare(c, token, row.workspace_id, row.password_hash))) {
+    const now = isoNow();
+    if (isMemoShareExpired(row.expires_at, now)) return shareExpired(c);
+    if (row.password_hash && !(await allowPasswordProtectedShare(c, token, row.password_hash))) {
       return sharePasswordRequired(c);
     }
 
-    const contentJson = JSON.parse(row.content_json) as TiptapDoc;
-    const referencedMemoIds = collectMemoLinkIds(resolveMemoContentDoc(contentJson, row.content_markdown));
+    const projected = await hydrateSharedMemo(c.env.storage.db, row.workspace_id, row.memo_id, row);
+    const contentJson = JSON.parse(projected.content_json) as TiptapDoc;
+    const referencedMemoIds = collectMemoLinkIds(resolveMemoContentDoc(contentJson, projected.content_markdown));
     const memoShareTokens: Record<string, string> = {};
     for (let offset = 0; offset < referencedMemoIds.length; offset += 80) {
       const batch = referencedMemoIds.slice(offset, offset + 80);
       const placeholders = batch.map(() => "?").join(", ");
       const linkedShares = await c.env.storage.db.prepare(
-        `SELECT ms.memo_id, ms.token
+        `SELECT ms.memo_id, COALESCE(ms.slug, ms.token) AS token
          FROM memo_shares ms
          INNER JOIN memos m ON m.id = ms.memo_id AND m.workspace_id = ms.workspace_id
-         WHERE ms.workspace_id = ? AND ms.memo_id IN (${placeholders}) AND m.is_deleted = 0`
-      ).bind(row.workspace_id, ...batch).all<ReferencedMemoShareRow>();
+         WHERE ms.workspace_id = ? AND ms.memo_id IN (${placeholders}) AND m.is_deleted = 0
+           AND (ms.expires_at IS NULL OR ms.expires_at > ?)`
+      ).bind(row.workspace_id, ...batch, now).all<ReferencedMemoShareRow>();
       for (const linkedShare of linkedShares.results) {
         memoShareTokens[linkedShare.memo_id] = linkedShare.token;
       }
@@ -188,22 +271,29 @@ export const registerPublicShareRoutes = (app: Hono<AppEnv>) => {
     const share: PublicMemoShare = {
       title: row.title,
       contentJson,
-      contentMarkdown: row.content_markdown,
+      contentMarkdown: projected.content_markdown,
       tags: parseJsonArray(row.tags_json),
       updatedAt: row.updated_at,
       memoShareTokens,
+      bodyFont: parsePublishedNoteBodyFont(row.note_body_font),
+      prose: publicNoteProseFromAccount(presentAccountNoteProse(row)),
+      showUpdatedAt: row.show_updated_at !== 0,
+      showBranding: row.show_branding !== 0,
     };
+    // Hono answers HEAD through this GET handler; a probe is not a view.
+    if (c.req.method === "GET") await recordMemoShareView(c.env.storage.db, token);
     c.header("Cache-Control", "private, no-store");
     c.header("X-Robots-Tag", "noindex, nofollow, noarchive");
     return c.json({ share });
   });
 
   app.post("/api/public/shares/:token/unlock", zValidator("json", PublicShareUnlockSchema), async (c) => {
-    const token = normalizeShareToken(c.req.param("token"));
+    const token = await resolveShareToken(c, c.req.param("token"));
     if (!token) return notFound(c, "Shared note not found");
 
     const gate = await loadShareGate(c, token);
     if (!gate) return notFound(c, "Shared note not found");
+    if (isMemoShareExpired(gate.expires_at)) return shareExpired(c);
     if (!gate.password_hash) {
       return apiError(c, "share_password_not_required", "This shared note does not require a password", 400);
     }
@@ -227,161 +317,194 @@ export const registerPublicShareRoutes = (app: Hono<AppEnv>) => {
        SET unlock_failed_count = 0, unlock_window_started_at = NULL, unlock_blocked_until = NULL
        WHERE token = ?`
     ).bind(token).run();
-    await setShareAccessCookie(c, token, gate.password_hash);
+    // Scope the grant to the address the visitor used, so a slug link keeps its unlock.
+    await setShareAccessCookie(c, token, gate.password_hash, shareAccessCookiePath(c.req.param("token").trim()));
     c.header("Cache-Control", "private, no-store");
     c.header("X-Robots-Tag", "noindex, nofollow, noarchive");
     return c.json({ ok: true });
   });
 
   app.get("/api/public/shares/:token/resources/:resourceId/blob", async (c) => {
-    const token = normalizeShareToken(c.req.param("token"));
-    if (!token) return notFound(c, "Shared resource not found");
+    const resource = await loadSharedResource(c, shareResourceNotFound);
+    if (resource instanceof Response) return resource;
 
-    const resource = await c.env.storage.db.prepare(
-      `SELECT r.object_key, r.storage_config_id, r.kind, r.mime_type, r.filename, r.byte_size,
-              ms.workspace_id, ms.password_hash
-       FROM memo_shares ms
-       INNER JOIN memos m ON m.id = ms.memo_id AND m.workspace_id = ms.workspace_id
-       INNER JOIN resources r ON r.memo_id = m.id
-       WHERE ms.token = ? AND r.id = ? AND m.is_deleted = 0 AND r.is_deleted = 0
-       LIMIT 1`
-    ).bind(token, c.req.param("resourceId")).first<SharedResourceRow>();
-    if (!resource) return notFound(c, "Shared resource not found");
-    if (resource.password_hash && !(await allowPasswordProtectedShare(c, token, resource.workspace_id, resource.password_hash))) {
-      return sharePasswordRequired(c);
-    }
-
-    const byteRange = parseByteRange(c.req.header("Range"), resource.byte_size);
-    if (byteRange.kind === "invalid") {
-      const response = rangeNotSatisfiable(resource.byte_size);
-      response.headers.set("Cache-Control", "private, no-store");
-      response.headers.set("X-Robots-Tag", "noindex, nofollow, noarchive");
-      return response;
-    }
-
-    const source = await resolveObjectStorage(c.env, resource.storage_config_id);
-    const object = await source.store.get(
-      resource.object_key,
-      byteRange.kind === "range" ? { range: byteRange.range } : undefined,
-    );
-    if (!object) return notFound(c, "Shared resource not found");
-
-    const headers = new Headers();
-    object.writeHttpMetadata(headers);
-    const playableMimeType = resolvePlayableMediaMimeType(resource.mime_type, resource.filename);
-    headers.set(
-      "Content-Type",
-      isPdfAttachment(resource.mime_type, resource.filename)
-        ? "application/pdf"
-        : playableMimeType ?? resource.mime_type ?? headers.get("Content-Type") ?? "application/octet-stream",
-    );
-    headers.set("Accept-Ranges", "bytes");
-    if (byteRange.kind === "range") {
-      const length = object.range?.length ?? byteRange.range.length;
-      headers.set("Content-Length", String(length));
-      headers.set(
-        "Content-Range",
-        `bytes ${byteRange.range.offset}-${byteRange.range.offset + length - 1}/${resource.byte_size}`,
-      );
-    } else {
-      headers.set("Content-Length", String(resource.byte_size));
-    }
-    headers.set("Content-Disposition", contentDisposition(resource.kind, resource.mime_type, resource.filename));
-    headers.set("Cache-Control", "private, no-store");
-    headers.set("X-Content-Type-Options", "nosniff");
-    headers.set("X-Robots-Tag", "noindex, nofollow, noarchive");
-    return new Response(object.body, { headers, status: byteRange.kind === "range" ? 206 : 200 });
+    return serveSharedResource(c, resource);
   });
 
   // A preview-sized derivative of a shared image, for `og:image`.
   //
-  // Why (2026-09-23): crawlers are fussy about image size. A share whose cover
-  // was the 1,073,160-byte 1440x1800 photo `/sd` attached previewed in WhatsApp
-  // with a title and description but no image, while every cover under ~540 KB
+  // Crawlers are fussy about image size: a share whose cover was the
+  // 1,073,160-byte 1440x1800 photo `/sd` attached previewed in WhatsApp with a
+  // title and description but no image, while every cover under ~540 KB
   // previewed fine. The original resource is never modified — this route serves
-  // a derivative, or the original when no derivative can be produced.
+  // a derivative, or — when none can be produced — `/blob`'s own hardened
+  // response. Only raster types we can name are previews: a stored SVG or HTML
+  // served inline would run on the app origin.
   app.get("/api/public/shares/:token/resources/:resourceId/preview", async (c) => {
-    const token = normalizeShareToken(c.req.param("token"));
-    if (!token) return notFound(c, "Shared resource not found");
-
-    const resource = await c.env.storage.db.prepare(
-      `SELECT r.object_key, r.storage_config_id, r.kind, r.mime_type, r.filename, r.byte_size,
-              ms.workspace_id, ms.password_hash
-       FROM memo_shares ms
-       INNER JOIN memos m ON m.id = ms.memo_id AND m.workspace_id = ms.workspace_id
-       INNER JOIN resources r ON r.memo_id = m.id
-       WHERE ms.token = ? AND r.id = ? AND m.is_deleted = 0 AND r.is_deleted = 0
-       LIMIT 1`
-    ).bind(token, c.req.param("resourceId")).first<SharedResourceRow>();
-    if (!resource) return notFound(c, "Shared resource not found");
-    // Same gate as /blob: a locked share serves no image to a crawler at all.
-    if (resource.password_hash && !(await allowPasswordProtectedShare(c, token, resource.workspace_id, resource.password_hash))) {
-      return sharePasswordRequired(c);
+    const resource = await loadSharedResource(c, shareResourceNotFound);
+    if (resource instanceof Response) return resource;
+    if (!resource.mime_type || !PREVIEWABLE_MIME_TYPES.has(resource.mime_type)) {
+      return shareResourceNotFound(c);
     }
 
-    const source = await resolveObjectStorage(c.env, resource.storage_config_id);
-    const object = await source.store.get(resource.object_key);
-    if (!object) return notFound(c, "Shared resource not found");
-
-    const cacheKey = previewCacheKey(c.req.param("resourceId"), resource.byte_size);
-    const cached = resource.kind === "image" ? getCachedPreview(cacheKey) : undefined;
-
+    // Our own headers only: a derivative never carries the object's metadata.
     const jpegResponse = (bytes: Uint8Array) => {
-      const headers = new Headers();
-      headers.set("Content-Type", "image/jpeg");
-      headers.set("Content-Length", String(bytes.byteLength));
-      // Uint8Array is a valid body at runtime; the cast is the same lib-typing
-      // friction handled in s3-compatible-storage-adapter.ts.
-      return new Response(bytes as BodyInit, { headers: withPreviewHeaders(headers) });
+      const headers = new Headers({
+        "Content-Type": "image/jpeg",
+        "Content-Length": String(bytes.byteLength),
+        "Cache-Control": "private, no-store",
+        "X-Robots-Tag": "noindex, nofollow, noarchive",
+        "X-Content-Type-Options": "nosniff",
+      });
+      return new Response(bytes as BodyInit, { headers });
     };
 
-    const serveOriginal = (body: ReadableStream | Uint8Array) => {
-      const headers = new Headers();
-      object.writeHttpMetadata(headers);
-      headers.set("Content-Type", resource.mime_type ?? headers.get("Content-Type") ?? "application/octet-stream");
-      headers.set("Content-Length", String(resource.byte_size));
-      return new Response(body as BodyInit, { headers: withPreviewHeaders(headers) });
-    };
-
+    const cacheKey = previewCacheKey(c.req.param("resourceId"), resource.byte_size, resource.updated_at);
+    const cached = getCachedPreview(cacheKey);
     if (cached) return jpegResponse(cached.bytes);
 
-    if (resource.kind === "image" && c.env.renderPreview) {
+    if (c.env.renderPreview) {
+      const source = await resolveObjectStorage(c.env, resource.storage_config_id);
+      const object = await source.store.get(resource.object_key);
+      if (!object) return shareResourceNotFound(c);
       const original = new Uint8Array(await new Response(object.body).arrayBuffer());
       const rendered = await c.env.renderPreview(original);
       if (rendered) {
         putCachedPreview(cacheKey, rendered);
         return jpegResponse(rendered.bytes);
       }
-      // No derivative could be produced — serve exactly what /blob serves, so a
-      // crawler never receives a broken image. The renderer logged the reason.
-      return serveOriginal(original);
+      // No derivative could be produced. The renderer logged the reason.
     }
 
-    // Not an image, or no renderer injected (the Cloudflare Worker): stream the
-    // resource the way /blob does.
-    return serveOriginal(object.body as ReadableStream);
+    // No renderer injected (the Cloudflare Worker) or no derivative: serve
+    // exactly what /blob serves, so a crawler never receives a broken image and
+    // no stored content escapes /blob's sandbox and attachment handling.
+    return serveSharedResource(c, resource);
   });
 };
 
-export const registerMemoShareRoutes = (app: Hono<AppEnv>) => {
+export const registerMemoShareRoutes = (
+  app: Hono<AppEnv>,
+  dependencies?: { isDemoMode?: (env: Bindings) => boolean },
+) => {
+  const checkDemoMode = dependencies?.isDemoMode ?? ((env: Bindings) => isDemoModeEnabled(env.EDGE_EVER_DEMO_MODE));
+
+  app.get("/api/v1/memo-shares", async (c) => {
+    const denied = requireUser(c);
+    if (denied) return denied;
+
+    const parsedLimit = Number(c.req.query("limit") ?? 50);
+    const parsedOffset = Number(c.req.query("offset") ?? 0);
+    const limit = Number.isSafeInteger(parsedLimit) ? Math.min(100, Math.max(1, parsedLimit)) : 50;
+    const offset = Number.isSafeInteger(parsedOffset) ? Math.min(1_000_000, Math.max(0, parsedOffset)) : 0;
+    const rows = await c.env.storage.db.prepare(
+      `SELECT ms.memo_id, ms.token, ms.slug, ms.created_at, ms.updated_at, ms.password_hash, ms.show_updated_at, ms.show_branding,
+              ms.expires_at, ms.view_count, ms.last_viewed_at,
+              m.title, m.notebook_id, n.name AS notebook_name
+       FROM memo_shares ms
+       INNER JOIN memos m ON m.id = ms.memo_id AND m.workspace_id = ms.workspace_id
+       LEFT JOIN notebooks n ON n.id = m.notebook_id AND n.workspace_id = m.workspace_id
+       WHERE ms.workspace_id = ? AND m.is_deleted = 0
+       ORDER BY ms.updated_at DESC, ms.id DESC
+       LIMIT ? OFFSET ?`
+    ).bind(getWorkspaceId(c), limit + 1, offset).all<ManagedMemoShareRow>();
+    const shares: ManagedMemoShare[] = rows.results.slice(0, limit).map((row) => ({
+      ...mapMemoShare(row),
+      memoTitle: row.title,
+      notebookId: row.notebook_id,
+      notebookName: row.notebook_name,
+    }));
+    c.header("Cache-Control", "private, no-store");
+    return c.json({ shares, nextOffset: rows.results.length > limit ? offset + limit : null });
+  });
+
+  app.put("/api/v1/me/note-body-font", zValidator("json", NoteBodyFontUpdateSchema), async (c) => {
+    const denied = requireUser(c);
+    if (denied) return denied;
+    if (checkDemoMode(c.env)) {
+      return apiError(c, "demo_mode_restricted", "Note body font is local-only in demo mode", 403);
+    }
+    const actorId = c.get("auth").actorId;
+    if (!actorId) return apiError(c, "note_body_font_unavailable", "This session cannot publish a note font", 403);
+    const bodyFont = c.req.valid("json").bodyFont;
+    await c.env.storage.db.prepare(
+      `UPDATE users SET note_body_font = ?, updated_at = ? WHERE id = ?`
+    ).bind(bodyFont, isoNow(), actorId).run();
+    return c.json({ bodyFont });
+  });
+
+  app.get("/api/v1/me/note-prose", async (c) => {
+    const denied = requireUser(c);
+    if (denied) return denied;
+    const actorId = c.get("auth").actorId;
+    if (!actorId) return apiError(c, "note_prose_unavailable", "This session cannot read note prose settings", 403);
+    const prose = await loadAccountNoteProse(c, actorId);
+    if (!prose) return notFound(c, "User not found");
+    return c.json(prose);
+  });
+
+  app.put("/api/v1/me/note-prose", zValidator("json", NoteProseUpdateSchema), async (c) => {
+    const denied = requireUser(c);
+    if (denied) return denied;
+    if (checkDemoMode(c.env)) {
+      return apiError(c, "demo_mode_restricted", "Note typography settings are local-only in demo mode", 403);
+    }
+    const actorId = c.get("auth").actorId;
+    if (!actorId) return apiError(c, "note_prose_unavailable", "This session cannot update note prose settings", 403);
+    const patch = c.req.valid("json");
+    const assignments: string[] = [];
+    const values: Array<string | number | null> = [];
+    if (patch.fontSize !== undefined) {
+      assignments.push("note_prose_font_size = ?");
+      values.push(patch.fontSize);
+    }
+    if (patch.lineHeight !== undefined) {
+      assignments.push("note_prose_line_height = ?");
+      values.push(patch.lineHeight === null ? null : String(patch.lineHeight));
+    }
+    if (patch.palette !== undefined) {
+      assignments.push("note_prose_palette = ?");
+      values.push(patch.palette);
+    }
+    if (patch.customCss !== undefined) {
+      assignments.push("note_prose_custom_css = ?");
+      values.push(patch.customCss === null ? null : sanitizeNoteProseCss(patch.customCss));
+    }
+    if (patch.customColors !== undefined) {
+      assignments.push("note_prose_custom_colors = ?");
+      values.push(patch.customColors === null ? null : JSON.stringify(patch.customColors));
+    }
+    assignments.push("updated_at = ?");
+    values.push(isoNow(), actorId);
+    await c.env.storage.db.prepare(
+      `UPDATE users SET ${assignments.join(", ")} WHERE id = ?`
+    ).bind(...values).run();
+    const prose = await loadAccountNoteProse(c, actorId);
+    if (!prose) return notFound(c, "User not found");
+    return c.json(prose);
+  });
+
   app.get("/api/v1/memos/:id/share", async (c) => {
     const denied = requireUser(c);
     if (denied) return denied;
 
+    c.header("Cache-Control", "private, no-store");
     const row = await c.env.storage.db.prepare(
-      `SELECT ms.memo_id, ms.token, ms.created_at, ms.updated_at, ms.password_hash
+      `SELECT ms.memo_id, ms.token, ms.slug, ms.created_at, ms.updated_at, ms.password_hash, ms.password_encrypted, ms.show_updated_at, ms.show_branding,
+              ms.expires_at, ms.view_count, ms.last_viewed_at
        FROM memo_shares ms
        INNER JOIN memos m ON m.id = ms.memo_id AND m.workspace_id = ms.workspace_id
        WHERE ms.memo_id = ? AND ms.workspace_id = ? AND m.is_deleted = 0
        LIMIT 1`
     ).bind(c.req.param("id"), getWorkspaceId(c)).first<MemoShareRow>();
-    return c.json({ share: row ? mapMemoShare(row) : null });
+    return c.json({ share: row ? mapMemoShare(row, row.password_hash ? await readSharePassword(row.password_encrypted, row.token, c.env, row.password_hash) : undefined) : null });
   });
 
   app.post("/api/v1/memos/:id/share", async (c) => {
     const denied = requireUser(c);
     if (denied) return denied;
 
+    c.header("Cache-Control", "private, no-store");
     const memoId = c.req.param("id");
     const workspaceId = getWorkspaceId(c);
     const memo = await c.env.storage.db.prepare(
@@ -391,7 +514,7 @@ export const registerMemoShareRoutes = (app: Hono<AppEnv>) => {
 
     const existing = await c.env.storage.db.prepare(selectMemoShareSql)
       .bind(memoId, workspaceId).first<MemoShareRow>();
-    if (existing) return c.json({ share: mapMemoShare(existing) });
+    if (existing) return c.json({ share: mapMemoShare(existing, existing.password_hash ? await readSharePassword(existing.password_encrypted, existing.token, c.env, existing.password_hash) : undefined) });
 
     const now = isoNow();
     const token = randomToken(SHARE_TOKEN_BYTES);
@@ -409,13 +532,14 @@ export const registerMemoShareRoutes = (app: Hono<AppEnv>) => {
     if (isNewShare) {
       await audit(c.env.storage.db, actor.actorType, actor.actorId, "memo.share_create", "memo", memoId, {});
     }
-    return c.json({ share: mapMemoShare(created) }, isNewShare ? 201 : 200);
+    return c.json({ share: mapMemoShare(created, created.password_hash ? await readSharePassword(created.password_encrypted, created.token, c.env, created.password_hash) : undefined) }, isNewShare ? 201 : 200);
   });
 
   app.patch("/api/v1/memos/:id/share", zValidator("json", MemoShareUpdateSchema), async (c) => {
     const denied = requireUser(c);
     if (denied) return denied;
 
+    c.header("Cache-Control", "private, no-store");
     const memoId = c.req.param("id");
     const workspaceId = getWorkspaceId(c);
     const existing = await c.env.storage.db.prepare(
@@ -427,10 +551,80 @@ export const registerMemoShareRoutes = (app: Hono<AppEnv>) => {
 
     const now = isoNow();
     const actor = getAuditActor(c);
-    if (!c.req.valid("json").passwordProtected) {
+    const { passwordProtected, password, slug, showUpdatedAt, showBranding, expiresAt } = c.req.valid("json");
+    const nextExpiresAt = expiresAt ? new Date(expiresAt).toISOString() : expiresAt;
+    if (nextExpiresAt && nextExpiresAt <= now) {
+      return apiError(c, "share_expiry_invalid", "The expiry must be in the future", 400);
+    }
+    if (slug !== undefined && slug !== (existing.slug ?? null)) {
+      if (slug !== null) {
+        await c.env.storage.db.prepare(
+          `INSERT OR IGNORE INTO memo_share_slug_claims (slug, workspace_id, created_at) VALUES (?, ?, ?)`
+        ).bind(slug, workspaceId, now).run();
+        const claim = await c.env.storage.db.prepare(
+          `SELECT workspace_id FROM memo_share_slug_claims WHERE slug = ?`
+        ).bind(slug).first<{ workspace_id: string }>();
+        if (claim?.workspace_id !== workspaceId) return shareSlugTaken(c);
+        const owner = await c.env.storage.db.prepare(
+          `SELECT memo_id FROM memo_shares WHERE slug = ? LIMIT 1`
+        ).bind(slug).first<{ memo_id: string }>();
+        if (owner) return shareSlugTaken(c);
+      }
+      try {
+        await c.env.storage.db.prepare(
+          `UPDATE memo_shares SET slug = ?, updated_at = ? WHERE memo_id = ? AND workspace_id = ?`
+        ).bind(slug, now, memoId, workspaceId).run();
+      } catch (error) {
+        // A concurrent claim of the same slug loses on the unique index.
+        if (String(error).includes("UNIQUE")) return shareSlugTaken(c);
+        throw error;
+      }
+      await audit(c.env.storage.db, actor.actorType, actor.actorId, slug ? "memo.share_slug_set" : "memo.share_slug_clear", "memo", memoId, {});
+    }
+    if ((showUpdatedAt !== undefined && showUpdatedAt !== (existing.show_updated_at !== 0)) ||
+        (showBranding !== undefined && showBranding !== (existing.show_branding !== 0))) {
       await c.env.storage.db.prepare(
         `UPDATE memo_shares
-         SET password_hash = NULL, unlock_failed_count = 0, unlock_window_started_at = NULL,
+         SET show_updated_at = COALESCE(?, show_updated_at), show_branding = COALESCE(?, show_branding), updated_at = ?
+         WHERE memo_id = ? AND workspace_id = ?`
+      ).bind(
+        showUpdatedAt === undefined ? null : Number(showUpdatedAt),
+        showBranding === undefined ? null : Number(showBranding),
+        now, memoId, workspaceId,
+      ).run();
+      await audit(
+        c.env.storage.db,
+        actor.actorType,
+        actor.actorId,
+        "memo.share_presentation_update",
+        "memo",
+        memoId,
+        { showUpdatedAt, showBranding },
+      );
+    }
+    if (nextExpiresAt !== undefined && nextExpiresAt !== (existing.expires_at ?? null)) {
+      await c.env.storage.db.prepare(
+        `UPDATE memo_shares SET expires_at = ?, updated_at = ? WHERE memo_id = ? AND workspace_id = ?`
+      ).bind(nextExpiresAt, now, memoId, workspaceId).run();
+      await audit(
+        c.env.storage.db,
+        actor.actorType,
+        actor.actorId,
+        nextExpiresAt ? "memo.share_expiry_set" : "memo.share_expiry_clear",
+        "memo",
+        memoId,
+        nextExpiresAt ? { expiresAt: nextExpiresAt } : {},
+      );
+    }
+    if (passwordProtected === undefined && password === undefined) {
+      const current = await c.env.storage.db.prepare(selectMemoShareSql)
+        .bind(memoId, workspaceId).first<MemoShareRow>() ?? existing;
+      return c.json({ share: mapMemoShare(current, current.password_hash ? await readSharePassword(current.password_encrypted, current.token, c.env, current.password_hash) : undefined) });
+    }
+    if (passwordProtected === false) {
+      await c.env.storage.db.prepare(
+        `UPDATE memo_shares
+         SET password_hash = NULL, password_encrypted = NULL, unlock_failed_count = 0, unlock_window_started_at = NULL,
              unlock_blocked_until = NULL, updated_at = ?
          WHERE memo_id = ? AND workspace_id = ?`
       ).bind(now, memoId, workspaceId).run();
@@ -440,14 +634,15 @@ export const registerMemoShareRoutes = (app: Hono<AppEnv>) => {
       return c.json({ share: mapMemoShare(cleared ?? { ...existing, password_hash: null, updated_at: now }) });
     }
 
-    const password = generateSharePassword();
-    const passwordHash = await hashPassword(password);
+    const nextPassword = password ?? generateSharePassword();
+    const passwordHash = await hashPassword(nextPassword);
+    const encrypted = await encryptSharePassword(nextPassword, existing.token, c.env);
     await c.env.storage.db.prepare(
       `UPDATE memo_shares
-       SET password_hash = ?, unlock_failed_count = 0, unlock_window_started_at = NULL,
+       SET password_hash = ?, password_encrypted = ?, unlock_failed_count = 0, unlock_window_started_at = NULL,
            unlock_blocked_until = NULL, updated_at = ?
        WHERE memo_id = ? AND workspace_id = ?`
-    ).bind(passwordHash, now, memoId, workspaceId).run();
+    ).bind(passwordHash, encrypted, now, memoId, workspaceId).run();
     await audit(
       c.env.storage.db,
       actor.actorType,
@@ -455,23 +650,25 @@ export const registerMemoShareRoutes = (app: Hono<AppEnv>) => {
       existing.password_hash ? "memo.share_password_rotate" : "memo.share_password_set",
       "memo",
       memoId,
-      {},
+      { custom: Boolean(password) },
     );
     const updated = await c.env.storage.db.prepare(selectMemoShareSql)
       .bind(memoId, workspaceId).first<MemoShareRow>();
-    return c.json({ share: mapMemoShare(updated ?? { ...existing, password_hash: passwordHash, updated_at: now }, password) });
+    return c.json({ share: mapMemoShare(updated ?? { ...existing, password_hash: passwordHash, updated_at: now }, nextPassword) });
   });
 
   app.delete("/api/v1/memos/:id/share", async (c) => {
     const denied = requireUser(c);
     if (denied) return denied;
 
+    c.header("Cache-Control", "private, no-store");
     const memoId = c.req.param("id");
     const workspaceId = getWorkspaceId(c);
     const existing = await c.env.storage.db.prepare(
       `SELECT memo_id FROM memo_shares WHERE memo_id = ? AND workspace_id = ?`
     ).bind(memoId, workspaceId).first<{ memo_id: string }>();
-    if (!existing) return notFound(c, "Active share not found");
+    // A retry after successful revocation already has the requested state.
+    if (!existing) return c.json({ ok: true });
 
     await c.env.storage.db.prepare(
       `DELETE FROM memo_shares WHERE memo_id = ? AND workspace_id = ?`
@@ -482,27 +679,27 @@ export const registerMemoShareRoutes = (app: Hono<AppEnv>) => {
   });
 
   // Resolve a share token to its note, for trusted API-token callers (the
-  // WhatsApp bot's /cv command). Not requireUser: that rejects API tokens.
-  // The owner is exempt from the share password, so a locked share still
-  // resolves here even though the public route would 403.
+  // WhatsApp bot's /cv command). Not requireUser: that rejects API tokens. The
+  // owner is exempt from the share password, so a locked share still resolves
+  // here even though the public route would 403.
   app.get("/api/v1/shares/:token", async (c) => {
     const denied = requireScopes(c, "read:memos");
     if (denied) return denied;
 
-    const token = normalizeShareToken(c.req.param("token"));
-    if (!token) return notFound(c, "Shared note not found");
+    const token = await resolveShareToken(c, c.req.param("token"));
+    if (!token) return shareNotFound(c);
 
     const row = await c.env.storage.db.prepare(
-      `SELECT ms.memo_id, m.title, mc.content_json, m.tags_json, m.updated_at, ms.password_hash
+      `SELECT ms.memo_id, m.title, mc.content_json, m.tags_json, m.updated_at,
+              ms.password_hash
        FROM memo_shares ms
        INNER JOIN memos m ON m.id = ms.memo_id AND m.workspace_id = ms.workspace_id
-       INNER JOIN memo_contents mc ON mc.memo_id = m.id
+       INNER JOIN memo_contents_for_read mc ON mc.memo_id = m.id
        WHERE ms.token = ? AND ms.workspace_id = ? AND m.is_deleted = 0
        LIMIT 1`
     ).bind(token, getWorkspaceId(c)).first<ResolvedShareRow>();
-    // Unknown, malformed and other-workspace tokens answer identically, so this
-    // cannot be used to probe for tokens outside the caller's workspace.
-    if (!row) return notFound(c, "Shared note not found");
+    // Unknown, malformed and other-workspace tokens answer identically.
+    if (!row) return shareNotFound(c);
 
     return c.json({
       share: {
@@ -517,13 +714,14 @@ export const registerMemoShareRoutes = (app: Hono<AppEnv>) => {
   });
 
   // Brings back the note behind a share link that was moved to the trash, so a
-  // link already sent works again. The share row survives trashing (see
-  // deleteMemosRecord); a permanently deleted or merged note has no row and 404s.
+  // link already sent works again. Trashing keeps the share row; a permanently
+  // deleted or merged note has no row and 404s.
   app.post("/api/v1/shares/:token/restore", async (c) => {
     const denied = requireScopes(c, "write:memos");
     if (denied) return denied;
-    const token = normalizeShareToken(c.req.param("token"));
-    if (!token) return notFound(c, "Shared note not found");
+
+    const token = await resolveShareToken(c, c.req.param("token"));
+    if (!token) return shareNotFound(c);
     const workspaceId = getWorkspaceId(c);
     const row = await c.env.storage.db.prepare(
       `SELECT m.id, m.title, m.is_deleted, m.merged_into_memo_id
@@ -531,8 +729,10 @@ export const registerMemoShareRoutes = (app: Hono<AppEnv>) => {
        INNER JOIN memos m ON m.id = ms.memo_id AND m.workspace_id = ms.workspace_id
        WHERE ms.token = ? AND ms.workspace_id = ?
        LIMIT 1`
-    ).bind(token, workspaceId).first<{ id: string; title: string | null; is_deleted: number; merged_into_memo_id: string | null }>();
-    if (!row || row.merged_into_memo_id) return notFound(c, "Shared note not found");
+    ).bind(token, workspaceId).first<{
+      id: string; title: string | null; is_deleted: number; merged_into_memo_id: string | null;
+    }>();
+    if (!row || row.merged_into_memo_id) return shareNotFound(c);
     if (row.is_deleted === 1) {
       await restoreMemosRecord(c.env.storage.db, workspaceId, [row.id], getAuditActor(c));
     }

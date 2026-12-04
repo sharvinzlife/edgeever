@@ -27,10 +27,7 @@ curl -fsSL https://edgeever.org/install.sh | bash
 检查通过。安装脚本和 Compose 配置使用官方 GHCR 镜像。再次执行同一命令即可
 升级，已有密码和 `/data` 卷保持不变。
 
-EdgeEver 官方容器镜像托管于 GitHub Container Registry（GHCR）。部分中国大陆
-网络环境可能出现连接缓慢或超时。如果无法正常拉取，请在部署前自行配置可用的
-网络代理或可信的镜像加速服务。第三方网络及镜像服务的可用性和安全性由
-用户自行评估。
+> 💡 **网络提示**：官方镜像托管于 GitHub（GHCR）。若在部分网络环境下遇到拉取缓慢或超时，请在部署前自行配置可用的网络代理或可信的镜像加速服务。
 
 默认情况下，脚本会通过当前用户的 crontab 设置每日自动更新，于服务器本地时间
 04:17 执行 `~/edgeever/update.sh`。更新程序会刷新 Compose 配置、拉取已配置的
@@ -92,6 +89,7 @@ Compose 会创建一个命名卷。所有需要在容器替换后保留的数据
 | `EDGE_EVER_SESSION_TTL_DAYS`           | `400`    | 登录会话有效期                            |
 | `EDGE_EVER_IDLE_TIMEOUT_SECONDS`       | `120`    | Bun 流式响应空闲超时，可设为 10 到 255 秒 |
 | `EDGE_EVER_CREDENTIALS_ENCRYPTION_KEY` | 写入 `/data` | 可选的独立 AI 凭据加密密钥。未设置时，Docker 会把认证 Secret 或自动生成的密钥写入 `/data/edgeever-secrets.json`。 |
+| `EDGE_EVER_COMMUNITY_REGISTRY_URL` | `https://plugins.edgeever.org/community-registry.json` | 签名社区插件目录的 HTTPS 地址。设为 `off` 或 `disabled` 可关闭社区目录、仅显示内置官方插件。 |
 
 Secret 可在受支持的变量名后追加 `_FILE`，并指向 Docker secret，例如
 `EDGE_EVER_AUTH_PASSWORD_FILE=/run/secrets/auth_password`。密码/hash 和 S3
@@ -159,6 +157,12 @@ docker compose ps
 回退应用镜像不会逆向撤销数据库 migration；需要回退数据时，应恢复升级前的
 卷备份。
 
+**受限笔记本 Token 与回滚。**旧版本会忽略 `notebook_access_json` /
+`notebook_default_access` 列，因此回滚到按笔记本授权功能之前的版本，会把每个
+受限 Token 静默放宽回整个工作区的完全访问。此类回滚前，请先列出受限 Token
+（`notebook_access_json IS NOT NULL`）并吊销，待再次升级后重新签发等效 Token。
+无限制 Token 不受影响。这些限制列是新增列，对旧版本无害。
+
 镜像默认命令是 `bun scripts/self-hosted-server.js`，同时保留
 `scripts/self-hosted-server.mjs` 作为别名，因为 NAS/GUI 面板常会沿用 v1.62
 及更早版本保存的启动命令。如果日志出现
@@ -174,6 +178,43 @@ docker compose ps
 docker build --tag edgeever:local .
 docker run --rm -p 8787:8787 \
   -e EDGE_EVER_AUTH_PASSWORD='请替换为足够长的随机密码' \
+  -v edgeever-data:/data \
+  edgeever:local
+```
+
+### 系统信息中的元数据
+
+**设置 → 系统信息** 会区分镜像如何构建与实例如何部署。官方镜像会填写构建字段；
+自行构建的镜像如未传入下列构建参数，这些字段显示为未知。
+
+| 字段 | 来源 | 含义 |
+| ---- | ---- | ---- |
+| 实例构建 | `--build-arg EDGE_EVER_BUILD_ID` | 构建镜像所用的提交 |
+| 镜像构建时间 | `--build-arg EDGE_EVER_BUILD_CREATED_AT`（ISO 8601） | 镜像的构建时间，而不是部署或启动时间 |
+| 镜像构建来源 | `--build-arg EDGE_EVER_BUILD_TRIGGER` / `EDGE_EVER_BUILD_METHOD` | 镜像的产出方式，例如官方正式版镜像为 `github_release` · `github_actions` |
+| 容器镜像来源 | 运行时 `EDGE_EVER_CONTAINER_IMAGE` | 镜像拉取自哪个仓库；官方 `compose.yaml` 会设置 |
+| 部署来源 | 运行时 `EDGE_EVER_DEPLOYMENT_TRIGGER` / `EDGE_EVER_DEPLOYMENT_METHOD` | 你如何部署此实例；未设置时为未知 |
+| 实例部署时间 | 仅 Cloudflare | Docker 不提供部署时间 |
+
+触发方式为 `github_release`、`main_push` 或 `manual`。`EDGE_EVER_DEPLOYMENT_METHOD=docker`
+表示容器部署，而 `github_actions`、`cloudflare_workers_builds` 和 `local_cli`
+表示执行构建或部署的机制。EdgeEver 不会自行推断 Docker 或镜像仓库，因为同一服务
+也可直接在 Bun 下运行，镜像也可能被复制到其他仓库。缺失或无效的值显示为未知。
+
+自行构建镜像时：
+
+```sh
+docker build \
+  --build-arg EDGE_EVER_BUILD_ID="$(git rev-parse HEAD)" \
+  --build-arg EDGE_EVER_BUILD_CREATED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  --build-arg EDGE_EVER_BUILD_TRIGGER=manual \
+  --build-arg EDGE_EVER_BUILD_METHOD=local_cli \
+  --tag edgeever:local .
+docker run --rm -p 8787:8787 \
+  -e EDGE_EVER_AUTH_PASSWORD='请替换为足够长的随机密码' \
+  -e EDGE_EVER_CONTAINER_IMAGE=edgeever:local \
+  -e EDGE_EVER_DEPLOYMENT_TRIGGER=manual \
+  -e EDGE_EVER_DEPLOYMENT_METHOD=docker \
   -v edgeever-data:/data \
   edgeever:local
 ```

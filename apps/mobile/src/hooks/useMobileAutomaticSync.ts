@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AppState, type AppStateStatus } from "react-native";
 import { useQueryClient } from "@tanstack/react-query";
-import type { createEdgeEverClient } from "@edgeever/client";
+import type { createMobileEdgeEverClient } from "@edgeever/client/mobile";
 import type { MemoDetail } from "@edgeever/shared";
 import {
   getMobileSyncRetryDelay,
@@ -11,8 +11,9 @@ import {
   type MobileSyncQueueItem,
 } from "../lib/sync-queue";
 import { replaceLocalMemoId, upsertLocalMemo } from "../lib/local-mirror";
+import { settleMobileSyncPass } from "./mobile-sync-settle";
 
-type MobileClient = ReturnType<typeof createEdgeEverClient>;
+type MobileClient = ReturnType<typeof createMobileEdgeEverClient>;
 
 export const useMobileAutomaticSync = ({
   client,
@@ -103,26 +104,24 @@ export const useMobileAutomaticSync = ({
       }
     } catch {
       // Queue metadata remains durable; the scheduled pass resumes it.
-    } finally {
-      await refreshSyncQueueItems();
-      runningRef.current = false;
-
-      if (requestedRef.current) {
-        const nextForce = requestedForceRef.current;
-        requestedRef.current = false;
-        requestedForceRef.current = false;
-        void runRef.current(nextForce);
-        return;
-      }
-
-      const retryDelay = await getMobileSyncRetryDelay(syncQueueScope);
-      if (retryDelay !== null) {
-        retryTimerRef.current = setTimeout(() => {
-          retryTimerRef.current = null;
-          void runRef.current(false);
-        }, retryDelay);
-      }
     }
+
+    await settleMobileSyncPass(
+      { running: runningRef, requested: requestedRef, requestedForce: requestedForceRef },
+      {
+        refreshQueueItems: refreshSyncQueueItems,
+        getRetryDelay: () => getMobileSyncRetryDelay(syncQueueScope),
+        rerun: (nextForce) => {
+          void runRef.current(nextForce);
+        },
+        scheduleRetry: (retryDelay) => {
+          retryTimerRef.current = setTimeout(() => {
+            retryTimerRef.current = null;
+            void runRef.current(false);
+          }, retryDelay);
+        },
+      },
+    );
   }, [client, dataScope, invalidateSyncedWorkspace, onMemoIdRemapped, queryClient, refreshSyncQueueItems, syncQueueScope]);
 
   const runForcedSync = useCallback(async () => {

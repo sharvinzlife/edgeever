@@ -21,8 +21,7 @@ import {
  * libvips rather than `sharp` because the self-hosted runtime stage ships a
  * single bundled `self-hosted-server.js` with no `node_modules` at all, so a
  * native npm module could not be loaded there, while an Alpine package adds a
- * real binary with no bundling step. `vips-tools` is built for musl and aarch64,
- * which is what the on-host OCI build needs.
+ * real binary with no bundling step.
  *
  * A derivative is produced lazily, on the first crawler hit, and then cached by
  * the route — so the resize cost is paid once per resource, not per unfurl.
@@ -105,8 +104,6 @@ export async function renderPreview(
 
     // JPEG has no alpha channel, and libvips composites it onto black — a
     // transparent logo would preview as a black box. Flatten onto white first.
-    // (`jpegsave --background` does NOT do this; it is a save option, not a
-    // composite, and the alpha is still dropped.)
     let encodablePath = thumbPath;
     if ((await headerField("bands", thumbPath)) >= 4) {
       encodablePath = join(dir, "flattened.v");
@@ -116,8 +113,7 @@ export async function renderPreview(
     let smallest: { bytes: Uint8Array; quality: number } | undefined;
     for (const quality of PREVIEW_QUALITIES) {
       const outPath = join(dir, `q${quality}.jpg`);
-      // No `--interlace`: libvips writes baseline JPEG by default, which is what
-      // the cap is documented against.
+      // No `--interlace`: libvips writes baseline JPEG by default.
       await run("vips", ["jpegsave", encodablePath, outPath, "--Q", String(quality), "--strip"]);
       const bytes = new Uint8Array(await readFile(outPath));
       if (!smallest || bytes.byteLength < smallest.bytes.byteLength) {

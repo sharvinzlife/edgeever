@@ -1,5 +1,7 @@
 import type {
   CompanionEvent,
+  CompanionModelContentPart,
+  CompanionPreparedMessage,
   CompanionPreparedTurn,
   CompanionQuestion,
   CompanionTodo,
@@ -8,14 +10,52 @@ import type {
   CompanionTurn,
   CompanionTurnCompleteInput,
 } from "@edgeever/shared";
-import { sealCompanionProcess } from "@edgeever/shared";
-import { isAiCorsFailure } from "./ai-direct-stream";
+import type { ModelMessage } from "ai";
+import {
+  COMPANION_RESPONSE_MAX_CHARS,
+  clipCompanionProcess,
+  clipToCharLimit,
+  companionFailureDiagnostics,
+  fitCompanionTurnBody,
+  sealCompanionProcess,
+} from "@edgeever/shared/companion";
+import { createClientUuid } from "@edgeever/shared/client-id";
+import { throwIfAborted } from "./abort-signal";
 import { createClientAiModel } from "./ai-model";
 
 const asRecord = (value: unknown): Record<string, unknown> | null =>
   value && typeof value === "object" ? value as Record<string, unknown> : null;
 
 const asString = (value: unknown) => typeof value === "string" ? value : null;
+
+const contentPart = (value: unknown): CompanionModelContentPart | null => {
+  const part = asRecord(value);
+  if (!part || Array.isArray(value)) return null;
+  if (part.type === "text" && typeof part.text === "string") return { type: "text", text: part.text };
+  if (part.type === "image" && typeof part.image === "string" && typeof part.mediaType === "string") {
+    return { type: "image", image: part.image, mediaType: part.mediaType };
+  }
+  if (part.type === "file" && typeof part.data === "string" && typeof part.mediaType === "string"
+    && (part.filename === undefined || typeof part.filename === "string")) {
+    return {
+      type: "file", data: part.data, mediaType: part.mediaType,
+      ...(typeof part.filename === "string" ? { filename: part.filename } : {}),
+    };
+  }
+  return null;
+};
+
+const messageContent = (role: string, content: unknown): CompanionPreparedMessage["content"] | null => {
+  if (typeof content === "string") return content;
+  if (role !== "user" || !Array.isArray(content) || content.length === 0) return null;
+  const parts: CompanionModelContentPart[] = [];
+  for (const item of content) {
+    const part = contentPart(item);
+    if (!part) return null;
+    parts.push(part);
+  }
+  return parts;
+};
 
 export const parsePreparedCompanion = (value: unknown): CompanionPreparedTurn | null => {
   const record = asRecord(value);
@@ -36,13 +76,15 @@ export const parsePreparedCompanion = (value: unknown): CompanionPreparedTurn | 
   ) {
     return null;
   }
-  const messages = record.messages.flatMap((item) => {
+  const messages: CompanionPreparedMessage[] = [];
+  for (const item of record.messages) {
     const message = asRecord(item);
-    if (!message || (message.role !== "user" && message.role !== "assistant") || typeof message.content !== "string") {
-      return [];
-    }
-    return [{ role: message.role as "user" | "assistant", content: message.content }];
-  });
+    const content = message && (message.role === "user" || message.role === "assistant")
+      ? messageContent(message.role, message.content)
+      : null;
+    if (!message || (message.role !== "user" && message.role !== "assistant") || content === null) return null;
+    messages.push({ role: message.role, content });
+  }
   const tools = record.tools.flatMap((item) => {
     const tool = asRecord(item);
     const inputSchema = asRecord(tool?.inputSchema);
@@ -68,7 +110,8 @@ export const companionDirectFailureCode = (error: unknown): string => {
   const status = typeof record?.statusCode === "number" ? record.statusCode
     : typeof record?.status === "number" ? record.status : undefined;
   const code = asString(record?.code);
-  if (code === "companion_context_changed" || code === "ai_not_configured" || code === "ai_credentials_rejected") return code;
+  if (code === "companion_context_changed" || code === "ai_not_configured" || code === "ai_credentials_rejected"
+    || code === "companion_response_too_long") return code;
   if (status === 401 || status === 403) return "ai_credentials_rejected";
   if (status === 402) return "ai_provider_payment_required";
   if (status === 429) return "ai_provider_rate_limited";
@@ -101,7 +144,7 @@ export const streamDirectCompanion = async (
     complete: (body: CompanionTurnCompleteInput) => Promise<{ turn: CompanionTurn }>;
   },
 ) => {
-  const { ToolLoopAgent, isStepCount, jsonSchema, tool } = await import("ai");
+  const { streamText, isStepCount, jsonSchema, tool } = await import("ai");
   let response = prepared.turn.response ?? "";
   let process = prepared.turn.process ?? "";
   let persisted = response.length;
@@ -117,21 +160,31 @@ export const streamDirectCompanion = async (
   const sealProcess = () => {
     if (!response.trim()) return;
     ({ process, response } = sealCompanionProcess(process, response));
+    process = clipCompanionProcess(process);
     persisted = 0;
     options.onEvent({ type: "process", text: process });
   };
 
   const finish = async (status: CompanionTurnCompleteInput["status"], usage?: { inputTokens?: number; outputTokens?: number }, error?: unknown) => {
     try {
-      const completed = await options.complete({
+      // Character limits alone are not enough: CJK text can exceed the request byte limit.
+      const completed = await options.complete(fitCompanionTurnBody({
         response, process, status, inputTokens: usage?.inputTokens, outputTokens: usage?.outputTokens,
-      });
-      if (status === "failed" && error) options.onEvent({ type: "error", code: companionDirectFailureCode(error) });
+      }));
+      if (status === "failed" && error) options.onEvent({ type: "error", code: companionDirectFailureCode(error), diagnostics: companionFailureDiagnostics(error) });
       else options.onEvent({ type: "done", turn: completed.turn });
     } catch (completeError) {
-      options.onEvent({ type: "error", code: companionDirectFailureCode(completeError) });
+      options.onEvent({ type: "error", code: companionDirectFailureCode(completeError), diagnostics: companionFailureDiagnostics(completeError) });
     }
   };
+
+  // Stops the provider request once the reply reaches the per-turn limit, without
+  // treating it as a user cancellation.
+  const modelStop = new AbortController();
+  const forwardAbort = () => modelStop.abort(options.signal?.reason);
+  if (options.signal?.aborted) forwardAbort();
+  else options.signal?.addEventListener("abort", forwardAbort, { once: true });
+  let responseLimitReached = false;
 
   try {
     const agentTools = Object.fromEntries(prepared.tools.map((definition) => [
@@ -142,16 +195,16 @@ export const streamDirectCompanion = async (
         execute: async (input: unknown) => {
           sealProcess();
           const pending: CompanionToolCall = {
-            id: crypto.randomUUID(), name: definition.name, status: "running", effects: [],
+            id: createClientUuid(), name: definition.name, status: "running", effects: [],
           };
           tools = [...tools, pending];
           options.onEvent({ type: "tools", tools, todos, questions });
-          const result = await options.executeTool({
+          const result = await options.executeTool(fitCompanionTurnBody({
             name: definition.name,
             input: (input && typeof input === "object" ? input : {}) as Record<string, unknown>,
             response,
             process,
-          });
+          }));
           tools = result.tools;
           todos = result.todos;
           questions = result.questions;
@@ -162,7 +215,7 @@ export const streamDirectCompanion = async (
       }),
     ]));
 
-    const agent = new ToolLoopAgent({
+    const generation = {
       model: createClientAiModel({
         provider: prepared.provider,
         baseUrl: prepared.baseUrl,
@@ -175,36 +228,72 @@ export const streamDirectCompanion = async (
       stopWhen: [isStepCount(prepared.maxSteps), () => pause.ask],
       maxOutputTokens: prepared.maxOutputTokens,
       maxRetries: 0,
+      // fullStream errors are handled below; SDK logging can expose request data.
+      onError: () => {},
+    };
+    const messages: ModelMessage[] = prepared.messages.map((message) => {
+      if (message.role === "assistant") {
+        if (typeof message.content !== "string") throw new Error("Assistant content must be a string.");
+        return { role: "assistant", content: message.content };
+      }
+      if (typeof message.content === "string") return { role: "user", content: message.content };
+      return {
+        role: "user",
+        content: message.content.map((part) => {
+          if (part.type === "text") return { type: "text" as const, text: part.text };
+          if (part.type === "image") return { type: "image" as const, image: part.image, mediaType: part.mediaType };
+          return { type: "file" as const, data: part.data, mediaType: part.mediaType, ...(part.filename ? { filename: part.filename } : {}) };
+        }),
+      };
     });
-    const result = await agent.stream({
-      messages: prepared.messages,
-      abortSignal: options.signal,
+    // Mark the end of the prompt so Anthropic can reuse the tools, instructions and messages on later agent steps.
+    const lastMessage = messages.at(-1);
+    if (lastMessage && prepared.tools.length) lastMessage.providerOptions = { anthropic: { cacheControl: { type: "ephemeral" } } };
+    const result = streamText({
+      ...generation,
+      messages,
+      abortSignal: modelStop.signal,
     });
     for await (const part of result.fullStream) {
-      options.signal?.throwIfAborted();
+      throwIfAborted(options.signal);
       if (part.type === "error") throw part.error;
       if (part.type !== "text-delta") continue;
       const delta = typeof part.text === "string" ? part.text : "";
       if (!delta) continue;
-      response += delta;
-      if (response.length > 16000) throw new Error("Response limit exceeded.");
-      options.onEvent({ type: "text-delta", text: delta });
+      const accepted = clipToCharLimit(delta, COMPANION_RESPONSE_MAX_CHARS - response.length);
+      response += accepted;
+      if (accepted) options.onEvent({ type: "text-delta", text: accepted });
+      if (accepted.length < delta.length) {
+        // Keep what fits, stop the model, and close the turn with a saveable reply.
+        responseLimitReached = true;
+        modelStop.abort();
+        break;
+      }
       if (response.length - persisted >= 300) {
-        await options.checkpoint({ response, process });
+        await options.checkpoint(fitCompanionTurnBody({ response, process }));
         persisted = response.length;
       }
+    }
+    if (responseLimitReached) {
+      Promise.resolve(result.totalUsage).catch(() => undefined);
+      await finish("failed", undefined, Object.assign(new Error("The reply reached the per-turn length limit."), {
+        code: "companion_response_too_long",
+      }));
+      return;
     }
     if (!response.trim() && !tools.some(item => item.status === "done") && !todos.length && !questions.length) {
       throw new Error("No text returned.");
     }
     const usage = usageFrom(await result.totalUsage);
-    await finish(pause.ask || questions.length ? "interrupted" : "completed", usage);
+    // Only a question asked in this run pauses it; older instances still return answered questions on resume.
+    await finish(pause.ask ? "interrupted" : "completed", usage);
   } catch (error) {
     if (options.signal?.aborted) {
       await finish("interrupted");
       return;
     }
-    if (isAiCorsFailure(error)) throw error;
     await finish("failed", undefined, error);
+  } finally {
+    options.signal?.removeEventListener("abort", forwardAbort);
   }
 };

@@ -38,6 +38,19 @@ const createDatabase = ({ rows = [], totalCount = rows.length } = {}) => {
 };
 
 describe("memo list service", () => {
+  for (const query of [undefined, "hello", "hello world", "%"]) test(`skips exact counts for opted-in ${query ?? "unfiltered"} result pages, while retaining lookahead cursors`, async () => {
+    const database = createDatabase({ rows: [memoRow("memo_1"), memoRow("memo_2"), memoRow("memo_3")] });
+    const result = await listMemos(database, { workspaceId: "ws_1", query, limit: 2, includeTotal: false });
+    expect(result.memos.map((memo) => memo.id)).toEqual(["memo_1", "memo_2"]);
+    expect(result.totalCount).toBeUndefined();
+    expect(result.nextCursor).toBeString();
+    expect(database.calls).toHaveLength(1);
+    expect(database.calls[0].sql).not.toMatch(/SELECT COUNT\s*\(\*\) AS count/i);
+    const end = await listMemos(createDatabase({ rows: [memoRow("memo_3")] }), { workspaceId: "ws_1", query, limit: 2, includeTotal: false, cursor: result.nextCursor });
+    expect(end.memos.map((memo) => memo.id)).toEqual(["memo_3"]);
+    expect(end.nextCursor).toBeNull();
+  });
+
   test("identifies diagram notes without exposing their source as the note type", () => {
     const content_markdown = serializeDiagramDocument(createDefaultDiagramDocument("architecture"));
 
@@ -91,6 +104,51 @@ describe("memo list service", () => {
     }
   });
 
+  test("paginates title Z-A by reverse title and keeps the update-time tie break", async () => {
+    const titleExpression = "LOWER(COALESCE(NULLIF(m.title, ''), '无标题笔记'))";
+    const firstDatabase = createDatabase({
+      rows: [memoRow("memo_1", { title: "Zulu" }), memoRow("memo_2", { title: "Alpha" })],
+      totalCount: 2,
+    });
+    const first = await listMemos(firstDatabase, {
+      workspaceId: "ws_1",
+      sort: "title-desc",
+      limit: 1,
+    });
+    const orderQuery = firstDatabase.calls.find((call) => call.sql.includes("ORDER BY"));
+
+    expect(orderQuery.sql).toContain(`m.is_pinned DESC, ${titleExpression} DESC, m.updated_at DESC, m.id DESC`);
+    expect(orderQuery.sql).not.toContain(`${titleExpression} ASC`);
+
+    const secondDatabase = createDatabase({ rows: [] });
+    await listMemos(secondDatabase, {
+      workspaceId: "ws_1",
+      sort: "title-desc",
+      limit: 1,
+      cursor: first.nextCursor,
+    });
+    const pageQuery = secondDatabase.calls.find((call) => call.sql.includes("SELECT m.id"));
+
+    expect(pageQuery.sql).toContain(`${titleExpression} < ?`);
+    expect(pageQuery.sql).not.toContain(`${titleExpression} > ?`);
+    expect(pageQuery.sql).toContain("m.updated_at < ?");
+    expect(pageQuery.parameters).toContain("zulu");
+    expect(pageQuery.parameters).toContain("2026-08-01T01:00:00.000Z");
+  });
+
+  test("keeps trash ordered by deletion time when the title sort is reversed", async () => {
+    const database = createDatabase();
+    await listMemos(database, {
+      workspaceId: "ws_1",
+      includeTrash: true,
+      sort: "title-desc",
+    });
+    const pageQuery = database.calls.find((call) => call.sql.includes("ORDER BY"));
+
+    expect(pageQuery.sql).toContain("ORDER BY m.deleted_at DESC, m.id DESC");
+    expect(pageQuery.sql).not.toContain("NULLIF(m.title, '')");
+  });
+
   test("filters by one exact tag in page and count queries", async () => {
     const database = createDatabase();
     await listMemos(database, {
@@ -108,7 +166,7 @@ describe("memo list service", () => {
     }
   });
 
-  test("combines FTS and escaped LIKE search for normal text", async () => {
+  test("combines FTS and bounded unsegmented LIKE fallback for normal text", async () => {
     const database = createDatabase();
     await listMemos(database, {
       workspaceId: "ws_1",
@@ -117,6 +175,7 @@ describe("memo list service", () => {
 
     expect(toFtsQuery("hello 100%")).toBe('"hello" "100"');
     expect(database.calls[0].sql).toContain("memos_fts MATCH ?");
+    expect(database.calls[0].sql).toContain("WHERE s.segmented_version = 0");
     expect(database.calls[0].parameters.slice(0, 4)).toEqual([
       '"hello" "100"',
       "%hello 100\\%%",
@@ -135,5 +194,40 @@ describe("memo list service", () => {
     expect(database.calls[0].sql).not.toContain("memos_fts MATCH");
     expect(database.calls[0].sql).toContain("m.title LIKE ?");
     expect(database.calls[0].parameters).toContain("%---%");
+  });
+
+  test("supports oldest-first updated and created sorts with ascending cursor bounds", async () => {
+    const database = createDatabase();
+    await listMemos(database, {
+      workspaceId: "ws_1",
+      sort: "updated-asc",
+    });
+    expect(database.calls[0].sql).toContain("ORDER BY m.is_pinned DESC, m.updated_at ASC, m.id ASC");
+
+    const updatedCursor = Buffer.from(
+      JSON.stringify({ sort: "updated-asc", id: "m_1", pinned: 0, updatedAt: "2026-01-01T00:00:00.000Z" }),
+    ).toString("base64url");
+    await listMemos(database, {
+      workspaceId: "ws_1",
+      sort: "updated-asc",
+      cursor: updatedCursor,
+    });
+    expect(database.calls[2].sql).toContain("m.updated_at > ? OR (m.updated_at = ? AND m.id > ?)");
+
+    await listMemos(database, {
+      workspaceId: "ws_1",
+      sort: "created-asc",
+    });
+    expect(database.calls[4].sql).toContain("ORDER BY m.is_pinned DESC, m.created_at ASC, m.id ASC");
+
+    const createdCursor = Buffer.from(
+      JSON.stringify({ sort: "created-asc", id: "m_1", pinned: 0, createdAt: "2026-01-01T00:00:00.000Z" }),
+    ).toString("base64url");
+    await listMemos(database, {
+      workspaceId: "ws_1",
+      sort: "created-asc",
+      cursor: createdCursor,
+    });
+    expect(database.calls[6].sql).toContain("m.created_at > ? OR (m.created_at = ? AND m.id > ?)");
   });
 });

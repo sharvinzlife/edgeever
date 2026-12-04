@@ -1,19 +1,36 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type Ref, type RefObject } from "react";
+import { createPortal } from "react-dom";
+import type { Transaction } from "@tiptap/pm/state";
 import type { Editor } from "@tiptap/react";
-import { ChevronDown, ChevronRight, ListTree } from "lucide-react";
+import { ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, Pin } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { buildOutlineTree, type OutlineItem, type OutlineTreeItem } from "@/lib/editor-outline";
+import { buildOutlineRailBars, buildOutlineTree, isPointWithinHoverSafeZone, type OutlineItem, type OutlineTreeItem } from "@/lib/editor-outline";
+import { mapCollapsedOutlinePositions, readOutlineSnapshot, restoreOutlinePositions, writeOutlineSnapshot, type OutlineSnapshot } from "@/lib/editor-outline-state";
 import { cn } from "@/lib/utils";
 import { EDITOR_OUTLINE_WIDTH } from "@/lib/workspace-ui";
 
 type EditorOutlineProps = {
   editor: Editor | null;
+  memoId: string;
+  editingMemoIdRef: RefObject<string | null>;
   scrollContainer: HTMLDivElement | null;
+  // Non-scrolling slot at the editor pane's top-right. The collapsed rail and
+  // hover popover portal here so they stay put while the note scrolls.
+  collapsedAnchor: HTMLElement | null;
   collapsed: boolean;
   shortcutLabel: string;
   onCollapsedChange: (collapsed: boolean) => void;
+  contentRef?: Ref<HTMLElement>;
 };
+
+const OUTLINE_INDENT = 12;
+const HOVER_OPEN_DELAY_MS = 40;
+const HOVER_CLOSE_DELAY_MS = 220;
+const POPOVER_EXIT_MS = 180;
+const COLLAPSE_HOVER_SUPPRESS_MS = 350;
+const POPOVER_SAFE_ZONE_PADDING = { top: 12, right: 24, bottom: 12, left: 12 } as const;
+const RAIL_BAR_WIDTH_CLASSES = ["w-4", "w-3", "w-2"] as const;
 
 const stripLeadingEmoji = (str: string): string => {
   const leadingEmojiRegex = /^(?:(?:[\u0030-\u0039#*]\uFE0F?\u20E3|\p{Extended_Pictographic}|[\u2460-\u24FF\u2600-\u27BF\u2B00-\u2BFF])[\uFE00-\uFE0F\u200D]*\s*)+/u;
@@ -29,13 +46,9 @@ const getOutlineItems = (editor: Editor): OutlineItem[] => {
     }
 
     const text = node.textContent.trim();
-    if (text) {
-      items.push({
-        level: Number(node.attrs.level) || 1,
-        pos,
-        text,
-      });
-    }
+    // Keep empty headings in the identity snapshot: clearing a title before
+    // retyping it must not discard its folding choice.
+    items.push({ level: Number(node.attrs.level) || 1, pos, text });
   });
 
   return items;
@@ -47,23 +60,293 @@ const sameOutlineItems = (left: OutlineItem[], right: OutlineItem[]) =>
     return other?.level === item.level && other.pos === item.pos && other.text === item.text;
   });
 
-export const EditorOutline = ({ editor, scrollContainer, collapsed, shortcutLabel, onCollapsedChange }: EditorOutlineProps) => {
+export const EditorOutline = ({ editor, memoId, editingMemoIdRef, scrollContainer, collapsedAnchor, collapsed, shortcutLabel, onCollapsedChange, contentRef }: EditorOutlineProps) => {
   const { t } = useTranslation();
   const [items, setItems] = useState<OutlineItem[]>([]);
   const [activePos, setActivePos] = useState<number | null>(null);
   const [collapsedPositions, setCollapsedPositions] = useState<Set<number>>(() => new Set());
+  const [hoverPreviewOpen, setHoverPreviewOpen] = useState(false);
+  const [popoverMounted, setPopoverMounted] = useState(false);
+  const [popoverVisible, setPopoverVisible] = useState(false);
+  const [railFocused, setRailFocused] = useState(false);
+  const hoverPreviewOpenRef = useRef(false);
+  hoverPreviewOpenRef.current = hoverPreviewOpen;
+  const popoverMountedRef = useRef(false);
+  popoverMountedRef.current = popoverMounted;
+  const openTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const unmountTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const enterFrameRef = useRef<number | null>(null);
+  const enterFrame2Ref = useRef<number | null>(null);
+  const suppressHoverUntilRef = useRef(0);
+  const suppressExitReopenRef = useRef(false);
+  const wasCollapsedRef = useRef(collapsed);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const railRef = useRef<HTMLButtonElement | null>(null);
+  const previewNavRef = useRef<HTMLElement | null>(null);
   const scrollTrackingPausedUntilRef = useRef(0);
+  const outlineRef = useRef<HTMLElement>(null);
   const tree = useMemo(() => buildOutlineTree(items), [items]);
+  const railBars = useMemo(() => buildOutlineRailBars(tree, activePos), [tree, activePos]);
 
-  const refresh = useCallback(() => {
-    if (!editor || editor.isDestroyed) {
-      setItems([]);
+  const clearHoverTimers = useCallback(() => {
+    if (openTimerRef.current) {
+      clearTimeout(openTimerRef.current);
+      openTimerRef.current = null;
+    }
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    if (unmountTimerRef.current) {
+      clearTimeout(unmountTimerRef.current);
+      unmountTimerRef.current = null;
+    }
+    if (enterFrameRef.current !== null) {
+      cancelAnimationFrame(enterFrameRef.current);
+      enterFrameRef.current = null;
+    }
+    if (enterFrame2Ref.current !== null) {
+      cancelAnimationFrame(enterFrame2Ref.current);
+      enterFrame2Ref.current = null;
+    }
+  }, []);
+
+  const openHoverPreview = useCallback(() => {
+    clearHoverTimers();
+    suppressExitReopenRef.current = false;
+    setHoverPreviewOpen(true);
+    if (popoverMountedRef.current) {
+      setPopoverVisible(true);
       return;
     }
+    setPopoverMounted(true);
+    setPopoverVisible(false);
+    enterFrameRef.current = requestAnimationFrame(() => {
+      enterFrameRef.current = null;
+      enterFrame2Ref.current = requestAnimationFrame(() => {
+        enterFrame2Ref.current = null;
+        if (hoverPreviewOpenRef.current) {
+          setPopoverVisible(true);
+        }
+      });
+    });
+  }, [clearHoverTimers]);
 
-    const nextItems = getOutlineItems(editor);
-    setItems((currentItems) => (sameOutlineItems(currentItems, nextItems) ? currentItems : nextItems));
-  }, [editor]);
+  const closeHoverPreview = useCallback((options?: { immediate?: boolean; suppressReopen?: boolean }) => {
+    clearHoverTimers();
+    suppressExitReopenRef.current = Boolean(options?.suppressReopen);
+    setHoverPreviewOpen(false);
+    setPopoverVisible(false);
+    if (options?.immediate || !popoverMountedRef.current) {
+      suppressExitReopenRef.current = false;
+      setPopoverMounted(false);
+      return;
+    }
+    unmountTimerRef.current = setTimeout(() => {
+      unmountTimerRef.current = null;
+      suppressExitReopenRef.current = false;
+      if (!hoverPreviewOpenRef.current) {
+        setPopoverMounted(false);
+      }
+    }, POPOVER_EXIT_MS);
+  }, [clearHoverTimers]);
+
+  const scheduleHoverOpen = useCallback((pointerType: string) => {
+    if (!collapsed || pointerType === "touch") return;
+    if (Date.now() < suppressHoverUntilRef.current) return;
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    if (unmountTimerRef.current) {
+      if (suppressExitReopenRef.current) return;
+      // Catching the popover mid-exit should smoothly reverse it back open immediately.
+      openHoverPreview();
+      return;
+    }
+    if (hoverPreviewOpenRef.current || openTimerRef.current) return;
+    openTimerRef.current = setTimeout(() => {
+      openTimerRef.current = null;
+      openHoverPreview();
+    }, HOVER_OPEN_DELAY_MS);
+  }, [collapsed, openHoverPreview]);
+
+  const scheduleHoverClose = useCallback((pointerType: string) => {
+    if (pointerType === "touch") return;
+    if (openTimerRef.current) {
+      clearTimeout(openTimerRef.current);
+      openTimerRef.current = null;
+    }
+    if (!hoverPreviewOpenRef.current || closeTimerRef.current) return;
+    closeTimerRef.current = setTimeout(() => {
+      closeTimerRef.current = null;
+      closeHoverPreview();
+    }, HOVER_CLOSE_DELAY_MS);
+  }, [closeHoverPreview]);
+
+  useEffect(() => {
+    if (!wasCollapsedRef.current && collapsed) {
+      suppressHoverUntilRef.current = Date.now() + COLLAPSE_HOVER_SUPPRESS_MS;
+    }
+    wasCollapsedRef.current = collapsed;
+    clearHoverTimers();
+    setHoverPreviewOpen(false);
+    setPopoverVisible(false);
+    setPopoverMounted(false);
+    setRailFocused(false);
+  }, [collapsed, clearHoverTimers]);
+
+  useEffect(() => clearHoverTimers, [clearHoverTimers]);
+
+  useEffect(() => {
+    if (items.length === 0) {
+      closeHoverPreview({ immediate: true });
+    }
+  }, [items.length, closeHoverPreview]);
+
+  useEffect(() => {
+    if (!hoverPreviewOpen || !popoverMounted) return;
+
+    const nav = previewNavRef.current;
+    const activeRow = nav?.querySelector<HTMLElement>('[aria-current="location"]');
+    if (nav && activeRow) {
+      const navRect = nav.getBoundingClientRect();
+      const rowRect = activeRow.getBoundingClientRect();
+      if (rowRect.top < navRect.top || rowRect.bottom > navRect.bottom) {
+        nav.scrollTop += (rowRect.top - navRect.top) - (nav.clientHeight - rowRect.height) / 2;
+      }
+    }
+  }, [hoverPreviewOpen, popoverMounted]);
+
+  useEffect(() => {
+    if (!popoverMounted) return;
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        closeHoverPreview({ suppressReopen: true });
+      }
+    };
+
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (target instanceof Node && popoverRef.current?.contains(target)) {
+        return;
+      }
+      closeHoverPreview({ suppressReopen: true });
+    };
+
+    const handlePointerMove = (event: PointerEvent) => {
+      if (event.pointerType === "touch") return;
+      const target = event.target;
+      const insidePopover = target instanceof Node && Boolean(popoverRef.current?.contains(target));
+      const insideTooltip = target instanceof Element && Boolean(target.closest("[data-radix-popper-content-wrapper]"));
+      const popoverRect = popoverRef.current?.getBoundingClientRect();
+      const insideSafeZone = popoverRect
+        ? isPointWithinHoverSafeZone(
+          { x: event.clientX, y: event.clientY },
+          popoverRect,
+          POPOVER_SAFE_ZONE_PADDING,
+        )
+        : false;
+      const railRect = railRef.current?.getBoundingClientRect();
+      const insideRail = railRect
+        ? isPointWithinHoverSafeZone({ x: event.clientX, y: event.clientY }, railRect)
+        : false;
+
+      if (insidePopover || insideTooltip || insideSafeZone || insideRail) {
+        if (closeTimerRef.current) {
+          clearTimeout(closeTimerRef.current);
+          closeTimerRef.current = null;
+        }
+        if (!hoverPreviewOpenRef.current && !suppressExitReopenRef.current && Date.now() >= suppressHoverUntilRef.current) {
+          openHoverPreview();
+        }
+        return;
+      }
+      suppressExitReopenRef.current = false;
+      scheduleHoverClose(event.pointerType);
+    };
+
+    const handleWindowLeave = () => {
+      scheduleHoverClose("mouse");
+    };
+
+    const handleWindowBlur = () => {
+      closeHoverPreview({ immediate: true });
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    document.addEventListener("pointerdown", handlePointerDown, true);
+    document.addEventListener("pointermove", handlePointerMove, { passive: true });
+    document.documentElement.addEventListener("mouseleave", handleWindowLeave);
+    window.addEventListener("blur", handleWindowBlur);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      document.removeEventListener("pointerdown", handlePointerDown, true);
+      document.removeEventListener("pointermove", handlePointerMove);
+      document.documentElement.removeEventListener("mouseleave", handleWindowLeave);
+      window.removeEventListener("blur", handleWindowBlur);
+    };
+  }, [popoverMounted, openHoverPreview, closeHoverPreview, scheduleHoverClose]);
+
+  const snapshotRef = useRef<OutlineSnapshot>({ items: [], collapsed: [] });
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const save = useCallback(() => {
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = setTimeout(() => {
+      writeOutlineSnapshot(memoId, snapshotRef.current);
+      saveTimerRef.current = null;
+    }, 250);
+  }, [memoId]);
+
+  useEffect(() => {
+    if (!editor || editor.isDestroyed || editingMemoIdRef.current !== memoId) return;
+    const initialItems = getOutlineItems(editor);
+    const initialCollapsed = restoreOutlinePositions(readOutlineSnapshot(memoId), initialItems);
+    snapshotRef.current = { items: initialItems, collapsed: [...initialCollapsed] };
+    setItems(initialItems.filter((item) => item.text));
+    setCollapsedPositions(initialCollapsed);
+
+    const refresh = ({ transaction }: { transaction: Transaction }) => {
+      if (!transaction.docChanged || editingMemoIdRef.current !== memoId || editor.isDestroyed) return;
+      const nextItems = getOutlineItems(editor);
+      const previous = snapshotRef.current;
+      // Draft hydration, source-mode edits and remote refreshes may replace the
+      // entire document. Transaction positions cannot identify headings then.
+      const replacesDocument = transaction.mapping.maps.some((map) => {
+        let replaces = false;
+        map.forEach((from, to) => { if (from === 0 && to >= transaction.before.content.size) replaces = true; });
+        return replaces;
+      });
+      const nextCollapsed = replacesDocument
+        ? restoreOutlinePositions(previous, nextItems)
+        : mapCollapsedOutlinePositions(new Set(previous.collapsed), transaction.mapping, nextItems);
+      snapshotRef.current = { items: nextItems, collapsed: [...nextCollapsed] };
+      const visibleItems = nextItems.filter((item) => item.text);
+      setItems((current) => sameOutlineItems(current, visibleItems) ? current : visibleItems);
+      setCollapsedPositions(nextCollapsed);
+      save();
+    };
+    const flush = () => {
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+      writeOutlineSnapshot(memoId, snapshotRef.current);
+    };
+    editor.on("transaction", refresh);
+    window.addEventListener("pagehide", flush);
+    return () => {
+      editor.off("transaction", refresh);
+      window.removeEventListener("pagehide", flush);
+      flush();
+    };
+  }, [editor, memoId, editingMemoIdRef, save]);
+
+  const changeCollapsedPositions = (next: Set<number>) => {
+    snapshotRef.current = { ...snapshotRef.current, collapsed: [...next] };
+    setCollapsedPositions(next);
+    writeOutlineSnapshot(memoId, snapshotRef.current);
+  };
 
   const updateActiveItem = useCallback(() => {
     if (!editor || editor.isDestroyed || items.length === 0) {
@@ -81,30 +364,31 @@ export const EditorOutline = ({ editor, scrollContainer, collapsed, shortcutLabe
   }, [editor, items]);
 
   useEffect(() => {
-    refresh();
     if (!editor) {
       return;
     }
 
-    editor.on("update", refresh);
     editor.on("selectionUpdate", updateActiveItem);
     return () => {
-      editor.off("update", refresh);
       editor.off("selectionUpdate", updateActiveItem);
     };
-  }, [editor, refresh, updateActiveItem]);
+  }, [editor, updateActiveItem]);
 
   useEffect(() => {
     updateActiveItem();
   }, [updateActiveItem]);
 
   useEffect(() => {
-    const availablePositions = new Set(items.map((item) => item.pos));
-    setCollapsedPositions((current) => {
-      const next = new Set([...current].filter((pos) => availablePositions.has(pos)));
-      return next.size === current.size ? current : next;
-    });
-  }, [items]);
+    if (activePos === null || (collapsed && !hoverPreviewOpen)) return;
+    const outline = collapsed ? previewNavRef.current : outlineRef.current;
+    const item = outline?.querySelector<HTMLElement>('[aria-current="location"]');
+    if (!outline || !item) return;
+
+    const outlineRect = outline.getBoundingClientRect();
+    const itemRect = item.getBoundingClientRect();
+    if (itemRect.top < outlineRect.top) outline.scrollTop -= outlineRect.top - itemRect.top;
+    else if (itemRect.bottom > outlineRect.bottom) outline.scrollTop += itemRect.bottom - outlineRect.bottom;
+  }, [activePos, collapsed, hoverPreviewOpen, items]);
 
   useEffect(() => {
     if (!scrollContainer || items.length === 0) {
@@ -165,30 +449,40 @@ export const EditorOutline = ({ editor, scrollContainer, collapsed, shortcutLabe
       }
     }
 
-    if (domElement) {
-      domElement.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
-
     try {
       const maxPos = editor.state.doc.content.size;
       const targetPos = Math.min(item.pos + 1, maxPos);
-      editor.chain().focus().setTextSelection(targetPos).run();
+      editor.commands.setTextSelection(targetPos);
+      if (editor.view.dom instanceof HTMLElement) {
+        editor.view.dom.focus({ preventScroll: true });
+      }
     } catch {
       // ignore selection positioning error
+    }
+
+    if (domElement) {
+      const prefersReducedMotion = typeof window.matchMedia === "function"
+        && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      domElement.scrollIntoView({ behavior: prefersReducedMotion ? "instant" : "smooth", block: "start" });
     }
   };
 
   const toggleItem = (pos: number) => {
-    setCollapsedPositions((current) => {
-      const next = new Set(current);
-      if (next.has(pos)) {
-        next.delete(pos);
-      } else {
-        next.add(pos);
-      }
-      return next;
-    });
+    const next = new Set(snapshotRef.current.collapsed);
+    if (next.has(pos)) next.delete(pos);
+    else next.add(pos);
+    changeCollapsedPositions(next);
   };
+
+  const parentPositions = useMemo(() => {
+    const positions: number[] = [];
+    const visit = (nodes: OutlineTreeItem[]) => nodes.forEach((node) => {
+      if (node.children.length) positions.push(node.pos);
+      visit(node.children);
+    });
+    visit(tree);
+    return positions;
+  }, [tree]);
 
   const renderItems = (treeItems: OutlineTreeItem[], depth = 0) => (
     <ol className={cn("space-y-0.5", depth > 0 && "py-0.5")}>
@@ -203,23 +497,19 @@ export const EditorOutline = ({ editor, scrollContainer, collapsed, shortcutLabe
           <li key={item.pos}>
             <div
               className={cn(
-                "group flex min-h-8 items-center rounded-[6px] pr-2 text-[13px] leading-5 transition-colors duration-150",
+                "relative group flex min-h-8 items-center rounded-[6px] pr-2 text-[12px] leading-5 transition-colors duration-150",
                 isActive
                   ? "bg-slate-100 text-slate-900"
                   : "text-slate-700 hover:bg-slate-50/70 hover:text-slate-900"
               )}
-              style={{
-                marginLeft: `${depth * -24}px`,
-                paddingLeft: `${depth * 24}px`,
-                width: `calc(100% + ${depth * 24}px)`,
-              }}
+              style={{ paddingLeft: depth * OUTLINE_INDENT }}
             >
               {hasChildren ? (
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <button
                       type="button"
-                      className="flex h-7 w-6 shrink-0 items-center justify-center rounded text-slate-400 transition-colors hover:bg-slate-200/70 hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/60"
+                      className="flex h-7 w-6 shrink-0 items-center justify-center rounded text-slate-400 transition-colors hover:bg-slate-200/70 hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/20"
                       onClick={() => toggleItem(item.pos)}
                       aria-label={toggleLabel}
                       aria-expanded={!itemCollapsed}
@@ -239,7 +529,7 @@ export const EditorOutline = ({ editor, scrollContainer, collapsed, shortcutLabe
 
               <button
                 type="button"
-                className="min-w-0 flex-1 truncate py-1 text-left font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/60"
+                className="min-w-0 flex-1 truncate py-1 text-left font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/20"
                 onClick={() => jumpToHeading(item)}
                 aria-current={isActive ? "location" : undefined}
               >
@@ -248,7 +538,12 @@ export const EditorOutline = ({ editor, scrollContainer, collapsed, shortcutLabe
             </div>
 
             {hasChildren && !itemCollapsed && (
-              <div className="ml-3 border-l border-slate-200/90 pl-3">
+              <div className="relative">
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-y-0 border-l border-slate-200/90"
+                  style={{ left: `calc(${depth * OUTLINE_INDENT}px + 0.75rem)` }}
+                />
                 {renderItems(item.children, depth + 1)}
               </div>
             )}
@@ -264,54 +559,180 @@ export const EditorOutline = ({ editor, scrollContainer, collapsed, shortcutLabe
 
   const outlineToggleLabel = `${t(collapsed ? "editor.showOutline" : "editor.hideOutline")} (${shortcutLabel})`;
 
-  return (
-    <TooltipProvider delayDuration={350} skipDelayDuration={100}>
-      <aside
-        className={cn(
-          "select-none overflow-x-hidden",
-          collapsed
-            ? "absolute right-2 top-6 z-10 h-8 w-8 overflow-hidden"
-            : "sticky top-6 h-fit max-h-[calc(100vh-8rem)] shrink-0 overflow-y-auto py-2"
-        )}
-        style={{
-          ...(!collapsed ? { width: EDITOR_OUTLINE_WIDTH } : {}),
-          fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif',
-        }}
-        aria-label={t("editor.outline")}
-      >
-        <div className={cn("flex", collapsed ? "justify-center" : "mb-3 justify-between px-1")}>
-          <Tooltip>
+  const handlePinOutline = () => {
+    closeHoverPreview({ immediate: true });
+    onCollapsedChange(false);
+  };
+
+  const renderBulkFoldControls = () => (
+    parentPositions.length > 0 ? (
+      <div className="flex shrink-0 items-center gap-0.5">
+        {([
+          ["editor.collapseAllOutline", ChevronsDownUp, true],
+          ["editor.expandAllOutline", ChevronsUpDown, false],
+        ] as const).map(([label, Icon, collapseAll]) => (
+          <Tooltip key={label}>
             <TooltipTrigger asChild>
               <button
                 type="button"
-                className={cn(
-                  "group flex items-center text-left text-[11px] font-bold uppercase tracking-wider text-slate-500 transition-colors hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/60",
-                  collapsed ? "h-7 w-7 justify-center rounded-md hover:bg-slate-100" : "gap-1.5 rounded-sm"
-                )}
-                onClick={() => onCollapsedChange(!collapsed)}
-                aria-expanded={!collapsed}
-                aria-label={outlineToggleLabel}
+                className="flex h-7 w-7 items-center justify-center rounded text-slate-500 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/20 disabled:opacity-40"
+                aria-label={t(label)}
+                disabled={collapseAll ? parentPositions.every((pos) => collapsedPositions.has(pos)) : collapsedPositions.size === 0}
+                onClick={() => changeCollapsedPositions(new Set(collapseAll ? parentPositions : []))}
               >
-                {collapsed ? (
-                  <ListTree className="h-4 w-4 text-slate-400 group-hover:text-slate-600" aria-hidden="true" />
-                ) : (
-                  <>
-                    <span>{t("editor.outline")}</span>
-                    <ChevronDown className="h-3 w-3 text-slate-400 transition-transform duration-200 group-hover:text-slate-600" aria-hidden="true" />
-                  </>
+                <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>{t(label)}</TooltipContent>
+          </Tooltip>
+        ))}
+      </div>
+    ) : null
+  );
+
+  const outline = (
+    <TooltipProvider delayDuration={350} skipDelayDuration={100}>
+      {collapsed ? (
+        <aside
+          className="pointer-events-none relative flex h-full max-h-full select-none flex-col items-end before:min-h-0 before:flex-1 before:content-[''] after:min-h-0 after:flex-[2.5] after:content-['']"
+          aria-label={t("editor.outline")}
+          data-editor-outline="collapsed"
+          data-editor-outline-preview={hoverPreviewOpen ? "open" : "closed"}
+        >
+          <Tooltip open={railFocused && !hoverPreviewOpen}>
+            <TooltipTrigger asChild>
+              <button
+                ref={railRef}
+                type="button"
+                className={cn(
+                  "group flex min-h-44 flex-col items-end justify-center gap-[8px] rounded-xl py-8 pl-5 pr-4 lg:pl-7 transition-[opacity,transform] duration-150 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/20 motion-reduce:transition-none",
+                  popoverVisible
+                    ? "pointer-events-none translate-x-1 opacity-0"
+                    : "pointer-events-auto translate-x-0 opacity-100"
                 )}
+                onPointerEnter={(event) => scheduleHoverOpen(event.pointerType)}
+                onPointerMove={(event) => scheduleHoverOpen(event.pointerType)}
+                onPointerLeave={(event) => {
+                  if (!hoverPreviewOpenRef.current) {
+                    scheduleHoverClose(event.pointerType);
+                  }
+                }}
+                onFocus={(event) => setRailFocused(event.currentTarget.matches(":focus-visible"))}
+                onBlur={() => setRailFocused(false)}
+                onClick={handlePinOutline}
+                aria-expanded={false}
+                aria-hidden={popoverVisible || undefined}
+                tabIndex={popoverVisible ? -1 : undefined}
+                aria-label={outlineToggleLabel}
+                data-editor-outline-rail=""
+              >
+                {railBars.map((bar) => (
+                  <span
+                    key={bar.key}
+                    aria-hidden="true"
+                    data-active={bar.active ? "true" : undefined}
+                    className={cn(
+                      "block h-[2px] rounded-full transition-[background-color,transform] duration-150",
+                      RAIL_BAR_WIDTH_CLASSES[bar.depth] ?? "w-2",
+                      bar.active
+                        ? "bg-slate-900"
+                        : "bg-slate-300/85 group-hover:bg-slate-400"
+                    )}
+                  />
+                ))}
               </button>
             </TooltipTrigger>
             <TooltipContent side="left">{outlineToggleLabel}</TooltipContent>
           </Tooltip>
-        </div>
 
-        {!collapsed && (
-          <nav className="pr-2" aria-label={t("editor.outline")}>
+          {popoverMounted && (
+            <div className="pointer-events-none absolute inset-y-0 right-3 flex flex-col items-end before:min-h-0 before:flex-1 before:content-[''] after:min-h-0 after:flex-[2.5] after:content-['']">
+              <div
+                ref={popoverRef}
+                className={cn(
+                  "flex min-h-0 max-h-full flex-col overflow-hidden rounded-xl border border-border/90 bg-popover/95 p-3 shadow-[0_12px_36px_rgba(15,23,42,0.14),0_2px_8px_rgba(15,23,42,0.06)] backdrop-blur-md",
+                  "origin-right transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] will-change-[opacity,transform] motion-reduce:transition-none motion-reduce:transform-none",
+                  popoverVisible
+                    ? "pointer-events-auto translate-x-0 scale-100 opacity-100"
+                    : "pointer-events-none translate-x-2.5 scale-[0.97] opacity-0",
+                )}
+                style={{ width: EDITOR_OUTLINE_WIDTH }}
+                data-editor-outline-popover=""
+                data-state={popoverVisible ? "open" : "closed"}
+                onPointerEnter={(event) => scheduleHoverOpen(event.pointerType)}
+                onPointerMove={(event) => scheduleHoverOpen(event.pointerType)}
+                onPointerLeave={(event) => scheduleHoverClose(event.pointerType)}
+              >
+                <div className="mb-2 flex items-center justify-between gap-2 px-1">
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <button
+                        type="button"
+                        className="group flex items-center gap-1.5 rounded-sm text-left text-xs font-bold uppercase tracking-wider text-slate-500 transition-colors hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/20"
+                        onClick={handlePinOutline}
+                        aria-expanded={false}
+                        aria-label={outlineToggleLabel}
+                      >
+                        <span>{t("editor.outline")}</span>
+                        <Pin className="h-3 w-3 text-slate-400 transition-colors group-hover:text-slate-600" aria-hidden="true" />
+                      </button>
+                    </TooltipTrigger>
+                    <TooltipContent side="left">{outlineToggleLabel}</TooltipContent>
+                  </Tooltip>
+                  {renderBulkFoldControls()}
+                </div>
+
+                <nav
+                  ref={previewNavRef}
+                  className="min-h-0 flex-1 overflow-y-auto pr-1"
+                  aria-label={t("editor.outline")}
+                >
+                  {renderItems(tree)}
+                </nav>
+              </div>
+            </div>
+          )}
+        </aside>
+      ) : (
+        <aside
+          ref={outlineRef}
+          className="sticky top-6 h-fit max-h-[calc(100vh-8rem)] shrink-0 select-none overflow-x-hidden overflow-y-auto pt-2 pb-16"
+          style={{ width: EDITOR_OUTLINE_WIDTH }}
+          aria-label={t("editor.outline")}
+          data-editor-outline="expanded"
+        >
+          <div className="mb-3 flex justify-between px-1">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  className="group flex items-center gap-1.5 rounded-sm text-left text-xs font-bold uppercase tracking-wider text-slate-500 transition-colors hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/20"
+                  onClick={() => onCollapsedChange(true)}
+                  aria-expanded={true}
+                  aria-label={outlineToggleLabel}
+                >
+                  <span>{t("editor.outline")}</span>
+                  <ChevronDown className="h-3 w-3 text-slate-400 transition-transform duration-200 group-hover:text-slate-600" aria-hidden="true" />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent side="left">{outlineToggleLabel}</TooltipContent>
+            </Tooltip>
+            {renderBulkFoldControls()}
+          </div>
+
+          <nav ref={contentRef} className="pr-2" aria-label={t("editor.outline")}>
             {renderItems(tree)}
           </nav>
-        )}
-      </aside>
+        </aside>
+      )}
     </TooltipProvider>
   );
+
+  // Absolute inside the note scroller is tied to the document top, so the
+  // button scrolls away. The anchor sits on the pane and does not scroll.
+  if (collapsed) {
+    return collapsedAnchor ? createPortal(outline, collapsedAnchor) : null;
+  }
+
+  return outline;
 };

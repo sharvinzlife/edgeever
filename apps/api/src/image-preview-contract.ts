@@ -5,15 +5,14 @@
  * Cloudflare Worker and the self-hosted Bun server, and the Worker has no
  * `node:child_process`. The libvips implementation lives in `image-preview.ts`,
  * which only `scripts/self-hosted-server.mjs` imports — the renderer reaches the
- * route as an injected runtime driver, the same way `storage` and
- * `publicNetworkFetch` do. Where no renderer is injected the route serves the
- * original bytes, which is exactly the pre-2026-09-23 behaviour.
+ * route as an injected runtime driver, the same way `storage` does. Where no
+ * renderer is injected the route serves the original bytes.
  *
  * Why the derivative exists: a share whose cover was the 1,073,160-byte
  * 1440x1800 photo `/sd` attached previewed in WhatsApp with a title and
  * description but no image, while every cover under ~540 KB previewed fine.
- * WhatsApp is widely reported to drop `og:image` somewhere above ~600 KB,
- * undocumented. The original upload is never modified.
+ * WhatsApp is widely reported to drop `og:image` somewhere above ~600 KB.
+ * The original upload is never modified.
  */
 
 export const PREVIEW_MAX_EDGE = 1200;
@@ -38,10 +37,11 @@ export type PreviewRenderer = (source: Uint8Array, logger?: PreviewLogger) => Pr
 
 const previewCache = new Map<string, PreviewImage>();
 
-// Keyed by resource id AND source size: resources are immutable per upload, but
-// `PUT /api/v1/resources/:id/blob` can replace one, and a size change is enough
-// to miss the stale entry.
-export const previewCacheKey = (resourceId: string, byteSize: number) => `${resourceId}:${byteSize}`;
+// Keyed by resource id, source size AND the row's updated_at: resources are
+// immutable per upload, but `PUT /api/v1/resources/:id/blob` can replace one
+// with different bytes of the same size, which updated_at still distinguishes.
+export const previewCacheKey = (resourceId: string, byteSize: number, updatedAt: string) =>
+  `${resourceId}:${byteSize}:${updatedAt}`;
 
 export const getCachedPreview = (key: string): PreviewImage | undefined => previewCache.get(key);
 

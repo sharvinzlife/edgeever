@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState, type ComponentRef, type ReactNode } from "react";
 import * as Clipboard from "expo-clipboard";
 import Constants from "expo-constants";
-import type { InstanceHealth } from "@edgeever/client";
-import { buildGitHubFeedbackUrl, formatClientDisplaySize, isClientAheadOfInstance, type AuthUser } from "@edgeever/shared";
+import type { InstanceHealth } from "@edgeever/client/mobile";
+import { buildGitHubFeedbackUrl, formatClientDisplaySize, isClientAheadOfInstance, toDevicePixelScreenSize, type AuthUser } from "@edgeever/shared/mobile-native";
 import { useQuery } from "@tanstack/react-query";
-import { BackHandler, Dimensions, Linking, Modal, PixelRatio, Platform, ScrollView, Switch, View } from "react-native";
+import { BackHandler, Dimensions, KeyboardAvoidingView, Linking, Modal, PixelRatio, Platform, ScrollView, Switch, View } from "react-native";
 import { Activity, ActivityIndicator, Check, ChevronDown, ChevronLeft, ChevronRight, Cloud, Copy, ExternalLink, Image as ImageIcon, Info, LogOut, MessageSquare, MonitorSmartphone, Moon, RefreshCw, ShieldCheck, SlidersHorizontal, Sun, UserRound } from "../components/icons";
 import { Pressable, Text } from "../components/LocalizedText";
-import { useMobileLocale } from "../lib/mobile-locale";
+import { useMobileLocale, getMobileCatalog, type MobileLocale } from "../lib/mobile-locale";
 import { useMobileTheme } from "../lib/mobile-theme";
 import { useMobileUpdate } from "../lib/mobile-update";
 import type { MobileLocalePreference } from "../lib/preferences";
@@ -34,15 +34,15 @@ const readMobileDeviceModel = () => {
 };
 
 const formatExecutionEnvironment = (environment: string | null | undefined, localePreference: MobileLocaleMode = "system") => {
-  const english = isEnglishMobileLocale(localePreference);
+  const locale = getResolvedMobileLocale(localePreference);
 
   switch (environment) {
     case "standalone":
-      return english ? "Standalone app" : "独立安装包";
+      return getMobileCatalog(locale).mobile.settings.standaloneApp;
     case "storeClient":
-      return english ? "Expo Go / development client" : "Expo Go / 开发客户端";
+      return getMobileCatalog(locale).mobile.settings.expoGo;
     case "bare":
-      return "Bare React Native";
+      return getMobileCatalog(locale).mobile.settings.nativeApp;
     default:
       return environment || getMobileSystemInfoText(localePreference).unknown;
   }
@@ -50,8 +50,14 @@ const formatExecutionEnvironment = (environment: string | null | undefined, loca
 const MOBILE_LOCALE_OPTIONS: Array<{ label: string; value: MobileLocalePreference }> = [
   { label: "跟随系统", value: "system" },
   { label: "简体中文", value: "zh-CN" },
+  { label: "繁體中文", value: "zh-TW" },
   { label: "English", value: "en-US" },
+  { label: "Español", value: "es" },
+  { label: "Deutsch", value: "de" },
+  { label: "Français", value: "fr" },
   { label: "日本語", value: "ja" },
+  { label: "Polski", value: "pl" },
+  { label: "Русский", value: "ru" },
 ];
 type SettingsTab = "general" | "account" | "system";
 export type MobileLocaleMode = MobileLocalePreference;
@@ -66,10 +72,13 @@ type MobileSystemInfoItem = {
   fullWidth?: boolean;
   label: string;
   localOnly?: boolean;
+  mono?: boolean;
   value: string;
+  wide?: boolean;
 };
 
 type MobileSystemInfoGroup = {
+  columns: number;
   description: string;
   id: "cloud" | "client" | "connection";
   items: MobileSystemInfoItem[];
@@ -79,6 +88,9 @@ type MobileSystemInfoGroup = {
 
 type MobileSyncDiagnostics = Awaited<ReturnType<typeof loadMobileSyncQueueSummary>>;
 
+/** Gap kept between the focused input and the top of the keyboard. */
+const KEYBOARD_CLEARANCE = 16;
+
 export const SettingsView = ({
   currentUser,
   imageCompressionEnabled,
@@ -86,7 +98,10 @@ export const SettingsView = ({
   onClose,
   onImageCompressionChange,
   onLocalePreferenceChange,
+  onShowDescendantNotesChange,
   onSignOut,
+  showDescendantNotes,
+  showDescendantNotesSaveFailed,
 }: {
   currentUser: AuthUser | null;
   imageCompressionEnabled: boolean;
@@ -94,7 +109,10 @@ export const SettingsView = ({
   onClose: () => void;
   onImageCompressionChange: (enabled: boolean) => void;
   onLocalePreferenceChange: (locale: MobileLocaleMode) => void;
+  onShowDescendantNotesChange: (enabled: boolean) => void;
   onSignOut: () => void;
+  showDescendantNotes: boolean;
+  showDescendantNotesSaveFailed: boolean;
 }) => {
   const { resolvedTheme, toggleTheme } = useMobileTheme();
   const { translate } = useMobileLocale();
@@ -104,6 +122,8 @@ export const SettingsView = ({
   const [localePickerOpen, setLocalePickerOpen] = useState(false);
   const [localePickerAnchor, setLocalePickerAnchor] = useState<{ left: number; top: number; width: number } | null>(null);
   const localeSelectRef = useRef<ComponentRef<typeof Pressable>>(null);
+  const settingsRootRef = useRef<View>(null);
+  const [keyboardOffset, setKeyboardOffset] = useState(0);
   const syncQueueScope = session?.baseUrl ?? "";
   const instanceDiagnosticsQuery = useQuery({
     queryKey: ["mobile", "system-info", "instance", session?.baseUrl],
@@ -217,6 +237,17 @@ export const SettingsView = ({
                 </View>
               </View>
             </View>
+            <View style={styles.settingsContentRow}>
+              <View style={styles.preferenceStack}>
+                <View style={styles.preferenceText}>
+                  <Text style={styles.settingsRowTitle}>父笔记本中显示子笔记本笔记</Text>
+                  {showDescendantNotesSaveFailed ? <Text accessibilityRole="alert" style={styles.errorText}>无法保存“父笔记本中显示子笔记本笔记”设置，请稍后重试</Text> : null}
+                </View>
+                <View style={styles.settingsSwitchStart}>
+                  <Switch accessibilityLabel={translate("是否在父笔记本中显示子笔记本中的笔记")} onValueChange={onShowDescendantNotesChange} value={showDescendantNotes} />
+                </View>
+              </View>
+            </View>
           </SettingsGroup>
         </View>
       );
@@ -249,7 +280,12 @@ export const SettingsView = ({
   };
 
   return (
-    <View style={styles.settingsScreen}>
+    <View
+      collapsable={false}
+      onLayout={() => settingsRootRef.current?.measureInWindow((_x, y) => setKeyboardOffset(y))}
+      ref={settingsRootRef}
+      style={styles.settingsScreen}
+    >
       <View style={styles.settingsHeader}>
         <Pressable accessibilityLabel="返回" onPress={() => activeTab ? setActiveTab(null) : onClose()} style={styles.settingsBackButton}>
           <ChevronLeft color="#64748b" size={21} />
@@ -268,7 +304,15 @@ export const SettingsView = ({
           <Text numberOfLines={1} style={styles.settingsThemeText}>{resolvedTheme === "dark" ? "切换到浅色模式" : "切换到深色模式"}</Text>
         </Pressable>
       </View>
-      <ScrollView contentContainerStyle={styles.settingsScrollContent} style={styles.viewBody}>
+      {/* Android draws edge-to-edge, so the window no longer resizes for the
+          keyboard; pad the scroll area instead. "padding" is used on both
+          platforms because "height" caches the initial height and gets it
+          wrong after the screen size changes (rotation, split screen). The
+          offset is this screen's distance from the top of the window (the
+          avoiding view only knows its position inside this screen) plus a
+          small clearance so the focused field does not touch the keyboard. */}
+      <KeyboardAvoidingView behavior="padding" keyboardVerticalOffset={keyboardOffset + KEYBOARD_CLEARANCE} style={styles.viewBody}>
+      <ScrollView contentContainerStyle={styles.settingsScrollContent} keyboardShouldPersistTaps="handled" style={styles.viewBody}>
         {activeTab === null ? (
           <View style={styles.settingsDetailList}>
             <View style={styles.settingsMenu}>
@@ -307,10 +351,7 @@ export const SettingsView = ({
               <Pressable accessibilityRole="link" onPress={() => void openFeedback()} style={[styles.settingsMenuRow, styles.settingsMenuRowBorder]}>
                 <View style={styles.settingsMenuLabel}>
                   <View style={[styles.settingsMenuIcon, styles.settingsFeedbackIcon]}><MessageSquare color="#64748b" size={17} /></View>
-                  <View style={styles.settingsFeedbackCopy}>
-                    <Text style={styles.settingsMenuText}>意见反馈</Text>
-                    <Text style={styles.settingsFeedbackDescription}>报告问题或提出功能建议</Text>
-                  </View>
+                  <Text style={styles.settingsMenuText}>提个 Issue</Text>
                 </View>
                 <ExternalLink color="#94a3b8" size={17} />
               </Pressable>
@@ -318,6 +359,7 @@ export const SettingsView = ({
           </View>
         ) : renderContent()}
       </ScrollView>
+      </KeyboardAvoidingView>
       <Modal animationType="fade" onRequestClose={() => setLocalePickerOpen(false)} statusBarTranslucent transparent visible={localePickerOpen && Boolean(localePickerAnchor)}>
         <Pressable onPress={() => setLocalePickerOpen(false)} style={styles.localePickerBackdrop}>
           {localePickerAnchor ? (
@@ -390,21 +432,23 @@ const SystemInfoCard = ({
   const [expanded, setExpanded] = useState(defaultExpanded);
   const { checkForUpdate, hasUpdate, openUpdate, status, updateKind } = useMobileUpdate();
   const localePreference = useMobileLocalePreference();
-  const english = isEnglishMobileLocale(localePreference);
+  const locale = getResolvedMobileLocale(localePreference);
   const copy = getMobileSystemInfoText(localePreference);
   const infoGroups = getMobileSystemInfoGroups(localePreference, { connectionState, instance, instanceUrl, sync });
   const description = hasUpdate ? copy.updateAvailableDescription : copy.description;
   const checking = status === "checking";
   const downloading = status === "downloading";
   const checkLabel = checking
-    ? (english ? "Checking…" : "正在检查…")
-    : (english ? "Check for updates" : "检查更新");
+    ? getMobileCatalog(locale).mobile.update.checking
+    : getMobileCatalog(locale).mobile.update.checkForUpdates;
   const openUpdateLabel = downloading
-    ? (english ? "Downloading…" : "正在下载…")
+    ? getMobileCatalog(locale).mobile.update.downloading
     : status === "ready"
-      ? (english ? "Restart to apply" : "重启以应用")
+      ? getMobileCatalog(locale).mobile.update.restartToApply
       : updateKind === "ota"
-        ? (english ? "Download update" : "下载更新")
+        ? getMobileCatalog(locale).mobile.update.downloadUpdate
+        : updateKind === "play"
+          ? getMobileCatalog(locale).mobile.update.updateWithGooglePlay
         : copy.openUpdate;
 
   const copySystemInfo = async () => {
@@ -430,7 +474,7 @@ const SystemInfoCard = ({
       </Pressable>
       {expanded ? (
         <View style={styles.settingsAccordionContent}>
-          <SettingsActionButton label={copied ? (english ? "Copied" : "已复制") : (english ? "Copy info" : "复制信息")} onPress={copySystemInfo}>
+          <SettingsActionButton label={copied ? getMobileCatalog(locale).common.copied : getMobileCatalog(locale).systemInfo.copy} onPress={copySystemInfo}>
             {copied ? <ShieldCheck color="#047857" size={16} /> : <Copy color="#0f172a" size={16} />}
           </SettingsActionButton>
           {hasUpdate ? (
@@ -460,143 +504,87 @@ const SystemInfoCard = ({
   );
 };
 
-const MobileSystemInfoSection = ({ group }: { group: MobileSystemInfoGroup }) => (
-  <View style={styles.systemInfoSection}>
-    <View style={styles.systemInfoSectionHeader}>
-      {group.id === "cloud"
-        ? <Cloud color="#047857" size={16} />
-        : group.id === "client"
-          ? <MonitorSmartphone color="#047857" size={16} />
-          : <Activity color="#047857" size={16} />}
-      <View style={styles.systemInfoSectionCopy}>
-        <Text style={styles.systemInfoSectionTitle}>{group.title}</Text>
-        <Text style={styles.systemInfoSectionDescription}>{group.description}</Text>
-      </View>
-    </View>
-    {group.notice ? (
-      <View accessibilityLiveRegion="polite" style={styles.systemInfoNotice}>
-        <Info color="#94a3b8" size={14} />
-        <Text style={styles.systemInfoNoticeText}>{group.notice}</Text>
-      </View>
-    ) : null}
-    <View style={styles.systemInfoRows}>
-      {layoutMobileSystemInfoRows(group.items).map((rowItems, rowIndex, rows) => (
-        <View
-          key={`${group.id}-row-${rowIndex}`}
-          style={[styles.systemInfoRow, rowIndex === rows.length - 1 && styles.systemInfoRowLast]}
-        >
-          {rowItems.map((item, itemIndex) => (
-            <View
-              key={item.label}
-              style={[styles.systemInfoCell, itemIndex < rowItems.length - 1 && styles.systemInfoCellDivider]}
-            >
-              <Text numberOfLines={1} style={styles.panelLabel}>{item.label}</Text>
-              <Text numberOfLines={item.fullWidth ? 3 : 1} selectable style={styles.systemInfoListValue}>{item.value}</Text>
-            </View>
-          ))}
+const MobileSystemInfoSection = ({ group }: { group: MobileSystemInfoGroup }) => {
+  return (
+    <View style={styles.systemInfoSection}>
+      <View style={styles.systemInfoSectionHeader}>
+        {group.id === "cloud"
+          ? <Cloud color="#047857" size={16} />
+          : group.id === "client"
+            ? <MonitorSmartphone color="#047857" size={16} />
+            : <Activity color="#047857" size={16} />}
+        <View style={styles.systemInfoSectionCopy}>
+          <Text style={styles.systemInfoSectionTitle}>{group.title}</Text>
+          <Text style={styles.systemInfoSectionDescription}>{group.description}</Text>
         </View>
-      ))}
+      </View>
+      {group.notice ? (
+        <View accessibilityLiveRegion="polite" style={styles.systemInfoNotice}>
+          <Info color="#94a3b8" size={14} />
+          <Text style={styles.systemInfoNoticeText}>{group.notice}</Text>
+        </View>
+      ) : null}
+      <View style={styles.systemInfoRows}>
+        {layoutMobileSystemInfoRows(group.items, group.columns).map((rowItems, rowIndex) => (
+          <View key={`${group.id}-row-${rowIndex}`} style={styles.systemInfoRow}>
+            {rowItems.map((item) => (
+              <View key={item.label} style={[styles.systemInfoCell, item.wide && group.columns === 3 && styles.systemInfoWideCell]}>
+                <Text style={styles.systemInfoItemLabel}>{item.label}</Text>
+                <Text selectable style={[styles.systemInfoListValue, item.mono && styles.systemInfoMonoValue]}>{item.value}</Text>
+              </View>
+            ))}
+          </View>
+        ))}
+      </View>
     </View>
-  </View>
-);
+  );
+};
 
 
-const getMobileSystemInfoText = (localePreference: MobileLocaleMode) =>
-  isEnglishMobileLocale(localePreference)
-    ? {
-        build: "Build",
-        client: "Client",
-        clientAheadOfInstanceCloudflare: "This client is newer than the connected cloud instance. You can wait for the daily automatic instance update, or run the Update deployed EdgeEver workflow.",
-        clientAheadOfInstanceDocker: "This client is newer than the connected cloud instance. You can wait for the daily automatic instance update, or run ./update.sh in the install directory (default ~/edgeever).",
-        clientAheadOfInstanceUnknown: "This client is newer than the connected cloud instance. You can wait for the daily automatic instance update, or update the instance manually.",
-        clientDescription: "The EdgeEver app and runtime environment on this device.",
-        clientSection: "Current client",
-        cloudDescription: "Version and deployment environment for the connected instance.",
-        cloudSection: "Cloud instance",
-        connected: "Connected",
-        connectionChecking: "Checking",
-        connectionDescription: "Connection and local sync queue status.",
-        connectionFailed: "Connection failed",
-        connectionSection: "Connection and sync",
-        containerImageSource: "Container image source",
-        databaseBackend: "Database backend",
-        databaseVersion: "Database version",
-        description: "View cloud instance and current client diagnostics.",
-        deploymentPlatform: "Deployment platform",
-        existingAttachments: "Existing attachments",
-        existingAttachmentsOriginalStorage: "Read from original storage",
-        failedSync: "Failed or conflicted",
-        followSystem: "Follow system",
-        installMode: "Mode",
-        instanceBuild: "Instance build",
-        instanceConnection: "Instance connection",
-        instanceUrl: "Instance URL",
-        instanceVersion: "Instance version",
-        language: "Language",
-        newUploadObjectStorage: "New upload object storage",
-        pendingSync: "Pending sync",
-        platform: "System",
-        mobileApp: "Mobile app",
-        platformVersion: "System version",
-        requestLatency: "Health check time",
-        deviceModel: "Device model",
-        screenResolution: "Screen resolution",
-        screenResolutionValue: "{{screen}} @{{dpr}}x",
-        timeZone: "Time zone",
-        openUpdate: "Get update",
-        title: "System info",
-        unknown: "Unknown",
-        updateAvailableDescription: "A new version is available. Tap for details.",
-        updateAvailableTitle: "Update available",
-        version: "Version",
-      }
-    : {
-        build: "构建",
-        client: "客户端",
-        clientAheadOfInstanceCloudflare: "当前客户端版本高于云端实例。可等待每天自动更新，或手动运行 Update deployed EdgeEver 工作流。",
-        clientAheadOfInstanceDocker: "当前客户端版本高于云端实例。可等待每天自动更新，或在安装目录执行 ./update.sh（默认 ~/edgeever）。",
-        clientAheadOfInstanceUnknown: "当前客户端版本高于云端实例。可等待每天自动更新，也可手动更新实例。",
-        clientDescription: "这台设备上的 EdgeEver 应用与运行环境。",
-        clientSection: "当前客户端",
-        cloudDescription: "当前连接实例的版本与部署环境。",
-        cloudSection: "云端实例",
-        connected: "连接正常",
-        connectionChecking: "正在检查",
-        connectionDescription: "实例连接与本地同步队列状态。",
-        connectionFailed: "连接失败",
-        connectionSection: "连接与同步",
-        containerImageSource: "容器镜像来源",
-        databaseBackend: "数据库后端",
-        databaseVersion: "数据库版本",
-        description: "查看云端实例与当前客户端的诊断信息。",
-        deploymentPlatform: "部署平台",
-        existingAttachments: "已有附件",
-        existingAttachmentsOriginalStorage: "继续从原存储读取",
-        failedSync: "失败或冲突",
-        followSystem: "跟随系统",
-        installMode: "安装形态",
-        instanceBuild: "实例构建",
-        instanceConnection: "实例连接",
-        instanceUrl: "实例地址",
-        instanceVersion: "实例版本",
-        language: "语言",
-        newUploadObjectStorage: "新上传对象存储",
-        pendingSync: "待同步",
-        platform: "系统",
-        mobileApp: "移动应用",
-        platformVersion: "系统版本",
-        requestLatency: "健康检查耗时",
-        deviceModel: "设备型号",
-        screenResolution: "屏幕分辨率",
-        screenResolutionValue: "{{screen}} @{{dpr}}x",
-        timeZone: "时区",
-        openUpdate: "前往更新",
-        title: "系统信息",
-        unknown: "未知",
-        updateAvailableDescription: "发现新版本，点按查看详情。",
-        updateAvailableTitle: "发现新版本",
-        version: "版本",
-      };
+const getMobileSystemInfoText = (localePreference: MobileLocaleMode) => {
+  const { mobile, systemInfo } = getMobileCatalog(getResolvedMobileLocale(localePreference));
+  return {
+    ...mobile.systemInfo,
+    client: systemInfo.client,
+    clientAheadOfInstanceCloudflare: systemInfo.clientAheadOfInstanceByPlatform.cloudflare,
+    clientAheadOfInstanceDocker: systemInfo.clientAheadOfInstanceByPlatform.docker,
+    clientAheadOfInstanceUnknown: systemInfo.clientAheadOfInstanceByPlatform.unknown,
+    clientDescription: systemInfo.clientSectionDescription,
+    clientSection: systemInfo.clientSection,
+    cloudDescription: systemInfo.cloudSectionDescription,
+    cloudSection: systemInfo.cloudSection,
+    connected: systemInfo.connectionConnected,
+    connectionChecking: systemInfo.connectionChecking,
+    connectionFailed: systemInfo.connectionFailed,
+    connectionSection: systemInfo.connectionSection,
+    containerImageSource: systemInfo.containerImageSource,
+    imageBuiltAt: systemInfo.imageBuiltAt,
+    databaseBackend: systemInfo.databaseBackend,
+    databaseVersion: systemInfo.databaseMigration,
+    deploymentPlatform: systemInfo.deploymentPlatform,
+    deploymentVersionTime: systemInfo.deploymentVersionTime,
+    deviceModel: systemInfo.deviceModel,
+    existingAttachments: systemInfo.existingAttachments,
+    failedSync: systemInfo.failedSync,
+    installMode: systemInfo.installMode,
+    instanceBuild: systemInfo.instanceBuild,
+    instanceConnection: systemInfo.instanceConnection,
+    instanceUrl: systemInfo.instanceUrl,
+    instanceVersion: systemInfo.instanceVersion,
+    language: systemInfo.language,
+    mobileApp: systemInfo.clients.mobileApp,
+    newUploadObjectStorage: systemInfo.newUploadObjectStorage,
+    pendingSync: systemInfo.pendingSync,
+    platform: systemInfo.os,
+    requestLatency: systemInfo.requestLatency,
+    screenResolution: systemInfo.screenResolution,
+    screenResolutionValue: systemInfo.screenResolutionValue,
+    timeZone: systemInfo.timeZone,
+    title: systemInfo.title,
+    unknown: systemInfo.unknown,
+    version: systemInfo.version,
+  };
+};
 
 const getMobileClientAheadNotice = (
   copy: ReturnType<typeof getMobileSystemInfoText>,
@@ -609,18 +597,18 @@ const getMobileClientAheadNotice = (
   return copy.clientAheadOfInstanceUnknown;
 };
 
-const getMobileDeploymentPlatform = (runtime: string | null | undefined, english: boolean) => {
+const getMobileDeploymentPlatform = (runtime: string | null | undefined, locale: MobileLocale) => {
   if (runtime === "cloudflare-workers") return "Cloudflare";
   if (runtime === "self-hosted-bun") return "Docker";
-  return english ? "Unknown" : "未知";
+  return getMobileCatalog(locale).systemInfo.unknown;
 };
 
-const getMobileContainerImageSource = (source: string | null | undefined, english: boolean) => {
+const getMobileContainerImageSource = (source: string | null | undefined, locale: MobileLocale) => {
   switch (source) {
     case "official-ghcr": return "GitHub Container Registry (GHCR)";
-    case "official-cn-mirror": return english ? "Official mainland China mirror" : "中国大陆官方镜像";
-    case "custom": return english ? "Custom image" : "自定义镜像";
-    default: return english ? "Unknown" : "未知";
+    case "official-cn-mirror": return getMobileCatalog(locale).systemInfo.containerImageSources["official-cn-mirror"];
+    case "custom": return getMobileCatalog(locale).systemInfo.containerImageSources.custom;
+    default: return getMobileCatalog(locale).systemInfo.unknown;
   }
 };
 
@@ -630,36 +618,60 @@ const getMobileDatabaseBackend = (backend: string | null | undefined, unknown: s
   return backend || unknown;
 };
 
-const getMobileObjectStorage = (health: InstanceHealth | undefined, english: boolean, unknown: string) => {
-  if (health?.objectStorageProvider === "s3") return english ? "Third-party S3-compatible OSS" : "第三方 S3 兼容 OSS";
+const getMobileObjectStorage = (health: InstanceHealth | undefined, locale: MobileLocale, unknown: string) => {
+  if (health?.objectStorageProvider === "s3") return getMobileCatalog(locale).systemInfo.objectStorageBackends.external_s3;
   if (health?.objectStorageProvider !== "builtin") return unknown;
   switch (health.storage?.resources) {
-    case "r2": return english ? "Built-in R2" : "内置 R2";
-    case "filesystem": return english ? "Local filesystem" : "本地文件系统";
-    case "s3": return english ? "Instance-provided S3-compatible storage" : "实例内置 S3 兼容存储";
+    case "r2": return getMobileCatalog(locale).systemInfo.objectStorageBackends.builtin_r2;
+    case "filesystem": return getMobileCatalog(locale).systemInfo.objectStorageBackends.builtin_filesystem;
+    case "s3": return getMobileCatalog(locale).systemInfo.objectStorageBackends.builtin_s3;
     default: return unknown;
   }
 };
 
-const layoutMobileSystemInfoRows = (items: MobileSystemInfoItem[]) => {
+const layoutMobileSystemInfoRows = (items: MobileSystemInfoItem[], columns: number) => {
   const rows: MobileSystemInfoItem[][] = [];
   let buffer: MobileSystemInfoItem[] = [];
+  const pushBufferedRows = () => {
+    if (buffer.length === 0) return;
+    if (columns === 3 && buffer.some((item) => item.wide)) {
+      let row: MobileSystemInfoItem[] = [];
+      let occupiedColumns = 0;
+      for (const item of buffer) {
+        const itemColumns = item.wide ? 2 : 1;
+        if (occupiedColumns + itemColumns > columns) {
+          rows.push(row);
+          row = [];
+          occupiedColumns = 0;
+        }
+        row.push(item);
+        occupiedColumns += itemColumns;
+      }
+      if (row.length > 0) rows.push(row);
+      buffer = [];
+      return;
+    }
+    const rowCount = Math.ceil(buffer.length / columns);
+    const baseRowSize = Math.floor(buffer.length / rowCount);
+    const extraItems = buffer.length % rowCount;
+    let offset = 0;
+    for (let rowIndex = 0; rowIndex < rowCount; rowIndex += 1) {
+      const rowSize = baseRowSize + (rowIndex < extraItems ? 1 : 0);
+      rows.push(buffer.slice(offset, offset + rowSize));
+      offset += rowSize;
+    }
+    buffer = [];
+  };
+
   for (const item of items) {
     if (item.fullWidth) {
-      if (buffer.length > 0) {
-        rows.push(buffer);
-        buffer = [];
-      }
+      pushBufferedRows();
       rows.push([item]);
       continue;
     }
     buffer.push(item);
-    if (buffer.length === 3) {
-      rows.push(buffer);
-      buffer = [];
-    }
   }
-  if (buffer.length > 0) rows.push(buffer);
+  pushBufferedRows();
   return rows;
 };
 
@@ -673,7 +685,6 @@ const getMobileSystemInfoGroups = (
   } = {},
 ): MobileSystemInfoGroup[] => {
   const copy = getMobileSystemInfoText(localePreference);
-  const english = isEnglishMobileLocale(localePreference);
   const resolvedLocale = getResolvedMobileLocale(localePreference);
   const platformName =
     Platform.OS === "android"
@@ -701,6 +712,7 @@ const getMobileSystemInfoGroups = (
 
   return [
     {
+      columns: resolvedLocale === "zh-CN" ? 3 : 2,
       description: copy.cloudDescription,
       id: "cloud",
       notice: getMobileClientAheadNotice(copy, instance?.version, instance?.health.runtime),
@@ -708,54 +720,71 @@ const getMobileSystemInfoGroups = (
         ...(diagnostics.instanceUrl
           ? [{ fullWidth: true, label: copy.instanceUrl, localOnly: true, value: diagnostics.instanceUrl }]
           : []),
-        { label: copy.instanceVersion, value: instance?.version ? `v${instance.version.replace(/^v/, "")}` : copy.unknown },
-        { label: copy.instanceBuild, value: instance?.health.build || copy.unknown },
-        { label: copy.databaseVersion, value: instance?.health.migration || copy.unknown },
+        { label: copy.instanceVersion, mono: true, value: instance?.version ? `v${instance.version.replace(/^v/, "")}` : copy.unknown },
+        { label: copy.databaseVersion, mono: true, value: instance?.health.migration || copy.unknown },
         { label: copy.databaseBackend, value: getMobileDatabaseBackend(instance?.health.storage?.database, copy.unknown) },
-        { label: copy.newUploadObjectStorage, value: getMobileObjectStorage(instance?.health, english, copy.unknown) },
+        { label: copy.deploymentPlatform, value: getMobileDeploymentPlatform(instance?.health.runtime, resolvedLocale) },
+        { label: copy.instanceBuild, mono: true, value: instance?.health.build || copy.unknown, wide: true },
+        {
+          label: copy.deploymentVersionTime,
+          value: instance?.health.deploymentVersionCreatedAt && Number.isFinite(Date.parse(instance.health.deploymentVersionCreatedAt))
+            ? new Intl.DateTimeFormat(resolvedLocale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(instance.health.deploymentVersionCreatedAt))
+            : copy.unknown,
+        },
+        { fullWidth: true, label: copy.newUploadObjectStorage, value: getMobileObjectStorage(instance?.health, resolvedLocale, copy.unknown) },
         ...(instance?.health.objectStorageProvider === "s3"
-          ? [{ label: copy.existingAttachments, value: copy.existingAttachmentsOriginalStorage }]
+          ? [{ fullWidth: true, label: copy.existingAttachments, value: copy.existingAttachmentsOriginalStorage }]
           : []),
-        { label: copy.deploymentPlatform, value: getMobileDeploymentPlatform(instance?.health.runtime, english) },
         ...(instance?.health.runtime === "self-hosted-bun"
-          ? [{ label: copy.containerImageSource, value: getMobileContainerImageSource(instance.health.containerImageSource, english) }]
+          ? [
+              { fullWidth: true, label: copy.containerImageSource, value: getMobileContainerImageSource(instance.health.containerImageSource, resolvedLocale) },
+              {
+                label: copy.imageBuiltAt,
+                value: instance.health.buildCreatedAt && Number.isFinite(Date.parse(instance.health.buildCreatedAt))
+                  ? new Intl.DateTimeFormat(resolvedLocale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(instance.health.buildCreatedAt))
+                  : copy.unknown,
+              },
+            ]
           : []),
       ],
       title: copy.cloudSection,
     },
     {
+      columns: resolvedLocale === "zh-CN" ? 3 : 2,
       description: copy.clientDescription,
       id: "client",
       items: [
-        { label: copy.version, value: `v${MOBILE_APP_VERSION}` },
-        { label: copy.build, value: __DEV__ ? "development" : "production" },
+        { label: copy.version, mono: true, value: `v${MOBILE_APP_VERSION}` },
+        { label: copy.build, value: __DEV__ ? copy.developmentBuild : copy.productionBuild },
         { label: copy.client, value: copy.mobileApp },
         { label: copy.platform, value: platformName },
-        { label: copy.platformVersion, value: String(Platform.Version) },
-        { label: copy.deviceModel, value: readMobileDeviceModel() || copy.unknown },
+        { label: copy.platformVersion, mono: true, value: Platform.OS === "android" ? `${Platform.constants.Release} (API ${Platform.Version})` : String(Platform.Version), wide: true },
+        { label: copy.deviceModel, value: readMobileDeviceModel() || copy.unknown, wide: true },
+        { label: copy.installMode, value: formatExecutionEnvironment(Constants.executionEnvironment, localePreference) },
         {
           fullWidth: true,
+          mono: true,
           label: copy.screenResolution,
-          value: formatClientDisplaySize({
+          value: formatClientDisplaySize(toDevicePixelScreenSize({
             devicePixelRatio: PixelRatio.get(),
             screenHeight: Dimensions.get("screen").height,
             screenWidth: Dimensions.get("screen").width,
-          }, copy.screenResolutionValue) || copy.unknown,
+          }), copy.screenResolutionValue) || copy.unknown,
         },
-        { label: copy.language, value: localePreference === "system" ? `${resolvedLocale} (${copy.followSystem})` : resolvedLocale },
-        { label: copy.timeZone, value: Intl.DateTimeFormat().resolvedOptions().timeZone || copy.unknown },
-        { label: copy.installMode, value: formatExecutionEnvironment(Constants.executionEnvironment, localePreference) },
+        { fullWidth: true, label: copy.language, mono: true, value: localePreference === "system" ? `${resolvedLocale} (${copy.followSystem})` : resolvedLocale },
+        { fullWidth: true, label: copy.timeZone, mono: true, value: Intl.DateTimeFormat().resolvedOptions().timeZone || copy.unknown },
       ],
       title: copy.clientSection,
     },
     {
+      columns: 2,
       description: copy.connectionDescription,
       id: "connection",
       items: [
         { label: copy.instanceConnection, value: connectionValue },
-        { label: copy.requestLatency, value: instance ? `${instance.latencyMs} ms` : copy.unknown },
-        { label: copy.pendingSync, value: pendingSync === null ? copy.unknown : String(pendingSync) },
-        { label: copy.failedSync, value: failedSync === null ? copy.unknown : String(failedSync) },
+        { label: copy.requestLatency, mono: true, value: instance ? `${instance.latencyMs} ms` : copy.unknown },
+        { label: copy.pendingSync, mono: true, value: pendingSync === null ? copy.unknown : String(pendingSync) },
+        { label: copy.failedSync, mono: true, value: failedSync === null ? copy.unknown : String(failedSync) },
       ],
       title: copy.connectionSection,
     },
@@ -788,5 +817,6 @@ const buildMobileFeedbackUrl = (
       ? "The following information was generated by EdgeEver to help diagnose the issue."
       : "以下信息由 EdgeEver 自动生成，可帮助定位问题。",
     titlePrefix: english ? "[Feedback] " : "[反馈] ",
+    client: "Android",
   });
 };

@@ -1,28 +1,30 @@
-import { CompanionDiscoveryCompleteSchema, CompanionDiscoverySettingsInputSchema, CompanionIdSchema, CompanionMemoryImportSchema, CompanionMemoryInputSchema, CompanionMemoryUpdateSchema,
+import { AiAttachmentSchema, CompanionDiscoveryCompleteSchema, CompanionDiscoverySettingsInputSchema, CompanionIdSchema, CompanionMemoryImportSchema, CompanionMemoryInputSchema, CompanionMemoryUpdateSchema,
   CompanionToolExecuteSchema, CompanionTurnCheckpointSchema, CompanionTurnCompleteSchema,
-  CompanionTurnInputSchema, CompanionTurnResumeSchema, sealCompanionProcess, type CompanionEvent, type CompanionSource, type CompanionToolCall, type CompanionTurnInput } from "@edgeever/shared";
+  CompanionTurnInputSchema, CompanionTurnResumeSchema, companionTurnLocale, type CompanionSource, type CompanionToolCall } from "@edgeever/shared";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import type { AppContext, AppEnv, Bindings } from "./api-context";
 import { AppError } from "./app-error";
-import { loadDefaultAiModel, loadDefaultAiModelCredentials } from "./ai-service";
-import { apiError, forbidden, notFound } from "./http-errors";
-import { DIRECT_AI_DISABLED, directAiDisabled } from "./fork-direct-ai";
+import { COMPANION_REQUEST_MAX_BYTES, EMPTY_AI_MODEL_OUTPUT_BUDGETS, resolveAiModelOutputBudget } from "@edgeever/shared";
+import { loadDefaultAiModelCredentials, resolveDefaultAiModel } from "./ai-service";
+import { apiError, forbidden, httpExceptionError, notFound } from "./http-errors";
 import { requireUser, getWorkspaceId } from "./request-auth";
 import { beginCompanionTurn, checkpointCompanionTurn, clearCompanionHistory, companionRevision,
   forgetCompanionMemory, getCompanionTurn, listCompanionMemories, listCompanionTurns, mapCompanionTurn,
-  resumeCompanionTurn, saveCompanionMemory, importCompanionMemories, turnAnswers, turnInputFromRow, type CompanionScope, type TurnRow } from "./companion-service";
+  resumeCompanionTurn, saveCompanionMemory, importCompanionMemories, turnAnswers, turnInputFromRow, type CompanionScope, } from "./companion-service";
 import { parseJsonArray, parseJsonObject } from "./companion-tool-receipts";
-import type { streamCompanion } from "./companion-runtime";
 import { prepareCompanionTurn, type CompanionRunState } from "./companion-prepare";
+import { assertCompanionAttachmentsSupported, bindCompanionTurnAttachments, storeCompanionAttachment } from "./companion-attachments";
 import { executeCompanionTurnTool, parseCompanionAgentSession } from "./companion-agent-tools";
 import { applyCompanionAction, dismissCompanionAction, listCompanionActions } from "./companion-actions";
-import { acknowledgeDiscovery, rememberDiscoveryFeedback, checkDiscoveries, completeDiscoveryGeneration, discoveryPreparePayload, getDiscoverySettings, listDiscoveries, saveDiscoverySettings, startDiscoveryCheck } from "./companion-discovery";
+import { acknowledgeDiscovery, rememberDiscoveryFeedback, completeDiscoveryGeneration, discoveryPreparePayload, getDiscoverySettings, listDiscoveries, saveDiscoverySettings, startDiscoveryCheck } from "./companion-discovery";
 
 const scopeFor = (c: AppContext): CompanionScope => ({ workspaceId: getWorkspaceId(c), ownerId: c.get("auth").actorId! });
 const fail = (c: AppContext, error: unknown) => {
   if (error instanceof AppError) return apiError(c, error.code, error.message, error.status);
+  const requestError = httpExceptionError(c, error);
+  if (requestError) return requestError;
   console.error("companion_failed", error instanceof Error ? error.name : "unknown");
   return apiError(c, "companion_failed", "The companion is unavailable. Please retry later.", 503);
 };
@@ -42,121 +44,34 @@ export const companionGenerationFailure = (error: unknown): { code: string } => 
   return { code: "companion_generation_failed" };
 };
 
-const streamCompanionTurn = (
-  c: AppContext,
-  dependencies: { stream?: typeof streamCompanion },
-  args: {
-    db: AppContext["env"]["storage"]["db"]; scope: CompanionScope; row: TurnRow; input: CompanionTurnInput;
-    model: Awaited<ReturnType<typeof loadDefaultAiModel>>; resume?: { response?: string; answers?: import("@edgeever/shared").CompanionAnswer[] };
-  },
-) => {
-  const { db, scope, row, input, model } = args;
-  const stop = new AbortController();
-  // Keep the wall clock inside the turn lease (90s) so a checkpoint still lands.
-  const timeout = setTimeout(() => stop.abort(), 85_000);
-  const signal = AbortSignal.any([stop.signal, c.req.raw.signal]);
-  const assertActive = async () => {
-    signal.throwIfAborted();
-    const current = await getCompanionTurn(db, scope, row.id);
-    if (!current || current.status !== "running" || await companionRevision(db, scope) !== row.memory_revision) {
-      stop.abort();
-      throw new AppError("companion_context_changed", "Context changed.", 409);
-    }
-  };
-  const encoder = new TextEncoder();
-  const body = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      let response = args.resume?.response ?? "";
-      let process = row.process_text ?? "";
-      let persisted = response.length;
-      const sources: CompanionSource[] = parseJsonArray(row.sources_json);
-      const run: CompanionRunState = {
-        tools: parseJsonArray(row.tools_json),
-        todos: parseJsonArray(row.todos_json),
-        questions: args.resume ? [] : parseJsonArray(row.questions_json),
-        pause: { ask: false },
-      };
-      const extras = () => ({ ...run, process });
-      const send = (event: CompanionEvent) => {
-        try { controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`)); }
-        catch { /* The client may have disconnected. */ }
-      };
-      const sealProcess = () => {
-        if (!response.trim()) return;
-        ({ process, response } = sealCompanionProcess(process, response));
-        persisted = 0;
-        send({ type: "process", text: process });
-      };
-      run.onProgress = async () => {
-        sealProcess();
-        await checkpointCompanionTurn(db, scope, row, response, sources, "running", undefined, extras());
-        send({ type: "tools", tools: run.tools, todos: run.todos, questions: run.questions });
-      };
-      try {
-        send({ type: "start", id: row.id });
-        if (process) send({ type: "process", text: process });
-        if (run.tools.length || run.todos.length) send({ type: "tools", tools: run.tools, todos: run.todos, questions: run.questions });
-        const [memories, history] = await Promise.all([listCompanionMemories(db, scope), listCompanionTurns(db, scope, input.threadId)]);
-        const stream = dependencies.stream ?? (await import("./companion-runtime")).streamCompanion;
-        await assertActive();
-        const result = await stream({
-          db, scope, input, model, memories, history, revision: row.memory_revision, signal, sources, assertActive, context: c, run,
-          resume: args.resume,
-        });
-        for await (const part of result.fullStream) {
-          signal.throwIfAborted();
-          if (part.type === "error") throw part.error;
-          if (part.type !== "text-delta") continue;
-          const delta = typeof part.text === "string" ? part.text : "";
-          if (!delta) continue;
-          response += delta;
-          if (response.length > 16000) throw new Error("Response limit exceeded.");
-          await assertActive();
-          send({ type: "text-delta", text: delta });
-          if (response.length - persisted >= 300) {
-            await checkpointCompanionTurn(db, scope, row, response, sources, "running", undefined, extras());
-            persisted = response.length;
-          }
-        }
-        await assertActive();
-        if (!response.trim() && !run.tools.some(tool => tool.status === "done") && !run.todos.length && !run.questions.length) {
-          throw new Error("No text returned.");
-        }
-        const usage = await result.totalUsage;
-        const status = run.pause.ask || run.questions.length ? "interrupted" : "completed";
-        await checkpointCompanionTurn(db, scope, row, response, sources, status, usage, extras());
-        const completed = await getCompanionTurn(db, scope, row.id);
-        if (completed) send({ type: "done", turn: mapCompanionTurn(completed) });
-      } catch (error) {
-        const current = await getCompanionTurn(db, scope, row.id);
-        const status = current?.status === "cancelled" || (error instanceof AppError && error.code === "companion_context_changed")
-          ? "cancelled" : signal.aborted ? "interrupted" : "failed";
-        if (current?.status === "running") {
-          await checkpointCompanionTurn(db, scope, row, response, sources, status, undefined, extras()).catch(() => {});
-        }
-        const finished = await getCompanionTurn(db, scope, row.id);
-        if (status === "interrupted" && finished) send({ type: "done", turn: mapCompanionTurn(finished) });
-        else send({ type: "error", ...companionGenerationFailure(error) });
-      } finally {
-        stop.abort();
-        clearTimeout(timeout);
-        try { controller.close(); } catch { /* The client may have disconnected. */ }
-      }
-    },
-    cancel() { stop.abort(); clearTimeout(timeout); },
-  });
-  return new Response(body, { headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store", "X-Accel-Buffering": "no" } });
-};
-
 export const registerCompanionRoutes = (parent: Hono<AppEnv>, dependencies: {
   isDemoMode: (env: Bindings) => boolean;
-  loadModel?: typeof loadDefaultAiModel;
   loadCredentials?: typeof loadDefaultAiModelCredentials;
-  stream?: typeof streamCompanion;
+  resolveModel?: typeof resolveDefaultAiModel;
 }) => {
   const app = new Hono<AppEnv>();
+  // Credentials and budget come from one default-model lookup (#652).
+  const resolveModel: typeof resolveDefaultAiModel = async (db, workspaceId, env) => {
+    if (dependencies.resolveModel) return dependencies.resolveModel(db, workspaceId, env);
+    if (dependencies.loadCredentials) {
+      return {
+        credentials: await dependencies.loadCredentials(db, workspaceId, env),
+        outputBudgets: EMPTY_AI_MODEL_OUTPUT_BUDGETS,
+        capabilities: null,
+        modelConfigId: "",
+        providerConfigId: "",
+        providerConfigVersion: "",
+      };
+    }
+    return resolveDefaultAiModel(db, workspaceId, env);
+  };
   app.onError((error, c) => fail(c, error));
-  app.use("/api/v1/companion/*", bodyLimit({ maxSize: 128 * 1024 }));
+  // Upload bodies exceed the JSON limit used by the rest of the companion API.
+  const limitCompanionBody = bodyLimit({ maxSize: COMPANION_REQUEST_MAX_BYTES });
+  app.use("/api/v1/companion/*", (c, next) => {
+    if (c.req.path.endsWith("/companion/attachments") && c.req.method === "POST") return next();
+    return limitCompanionBody(c, next);
+  });
   app.use("/api/v1/companion/*", async (c, next) => {
     const denied = requireUser(c);
     if (denied) return denied;
@@ -173,29 +88,16 @@ export const registerCompanionRoutes = (parent: Hono<AppEnv>, dependencies: {
     // Turning Paw mode off must remain possible when a provider is unavailable.
     const previous = await getDiscoverySettings(c.env.storage.db, scopeFor(c));
     if (input.enabled && !previous.enabled) {
-      await (dependencies.loadModel ?? loadDefaultAiModel)(c.env.storage.db, getWorkspaceId(c), c.env);
+      await (dependencies.loadCredentials ?? loadDefaultAiModelCredentials)(c.env.storage.db, getWorkspaceId(c), c.env);
     }
     return c.json({ settings: await saveDiscoverySettings(c.env.storage.db, scopeFor(c), input) });
   });
   app.get("/api/v1/companion/discovery", async c => c.json({ items: await listDiscoveries(c.env.storage.db, scopeFor(c)) }));
-  app.post("/api/v1/companion/discovery/check", async c => {
-    const stop = new AbortController();
-    const timeout = setTimeout(() => stop.abort(), 60_000);
-    try {
-      await checkDiscoveries(c.env.storage.db, scopeFor(c), {
-        locale: c.req.query("locale") === "zh-CN" ? "zh-CN" : "en-US",
-        signal: AbortSignal.any([stop.signal, c.req.raw.signal]),
-        loadModel: () => (dependencies.loadModel ?? loadDefaultAiModel)(c.env.storage.db, getWorkspaceId(c), c.env),
-      });
-      return c.json({ items: await listDiscoveries(c.env.storage.db, scopeFor(c)) });
-    } finally { clearTimeout(timeout); }
-  });
   app.post("/api/v1/companion/discovery/check/prepare", async c => {
-    if (DIRECT_AI_DISABLED) return directAiDisabled(c);
     const stop = new AbortController();
     const timeout = setTimeout(() => stop.abort(), 60_000);
     try {
-      const locale = c.req.query("locale") === "zh-CN" ? "zh-CN" : "en-US";
+      const locale = companionTurnLocale(c.req.query("locale"));
       const db = c.env.storage.db;
       const scope = scopeFor(c);
       let credentials: Awaited<ReturnType<typeof loadDefaultAiModelCredentials>> | undefined;
@@ -219,26 +121,6 @@ export const registerCompanionRoutes = (parent: Hono<AppEnv>, dependencies: {
         AbortSignal.any([stop.signal, c.req.raw.signal]),
       );
       return c.json({ items: await listDiscoveries(c.env.storage.db, scopeFor(c)) });
-    } finally { clearTimeout(timeout); }
-  });
-  app.post("/api/v1/companion/discovery/check/proxy", zValidator("json", CompanionDiscoveryCompleteSchema.pick({ turnId: true })), async c => {
-    const stop = new AbortController();
-    const timeout = setTimeout(() => stop.abort(), 60_000);
-    try {
-      const turnId = c.req.valid("json").turnId;
-      const db = c.env.storage.db;
-      const scope = scopeFor(c);
-      const turn = await getCompanionTurn(db, scope, turnId);
-      if (!turn || turn.status !== "running") throw new AppError("companion_discovery_conflict", "Discovery settings or notes changed. Refresh before continuing.", 409);
-      const session = JSON.parse(turn.agent_session_json || "{}") as { generationInput?: import("./companion-discovery-context").DiscoveryContextInput };
-      if (!session.generationInput) throw new AppError("companion_discovery_conflict", "Discovery settings or notes changed. Refresh before continuing.", 409);
-      const model = await (dependencies.loadModel ?? loadDefaultAiModel)(db, scope.workspaceId, c.env);
-      const { generateCompanionDiscovery } = await import("./companion-discovery-runtime");
-      const output = await generateCompanionDiscovery({
-        ...session.generationInput, model, signal: AbortSignal.any([stop.signal, c.req.raw.signal]),
-      });
-      await completeDiscoveryGeneration(db, scope, turnId, output, AbortSignal.any([stop.signal, c.req.raw.signal]));
-      return c.json({ items: await listDiscoveries(db, scope) });
     } finally { clearTimeout(timeout); }
   });
   app.post("/api/v1/companion/discovery/:id/feedback", async c => {
@@ -294,23 +176,7 @@ export const registerCompanionRoutes = (parent: Hono<AppEnv>, dependencies: {
       .bind(getWorkspaceId(c), c.get("auth").actorId, c.req.param("id")).run();
     return c.json({ ok: true });
   });
-  app.post("/api/v1/companion/turns/:id/resume", zValidator("json", CompanionTurnResumeSchema), async c => {
-    if (!CompanionIdSchema.safeParse(c.req.param("id")).success) return notFound(c, "Conversation not found.");
-    const db = c.env.storage.db;
-    const scope = scopeFor(c);
-    const answers = c.req.valid("json").answers;
-    const previous = await getCompanionTurn(db, scope, c.req.param("id"));
-    if (!previous) return notFound(c, "Conversation not found.");
-    if (parseJsonArray(previous.questions_json).length && !answers?.length) {
-      return apiError(c, "companion_answers_required", "Answer the questions before continuing.", 400);
-    }
-    const model = await (dependencies.loadModel ?? loadDefaultAiModel)(db, scope.workspaceId, c.env);
-    const row = await resumeCompanionTurn(db, scope, previous.id, answers);
-    const input = turnInputFromRow(row);
-    return streamCompanionTurn(c, dependencies, { db, scope, row, input, model, resume: { response: row.response, answers: answers ?? turnAnswers(row) } });
-  });
   app.post("/api/v1/companion/turns/:id/resume/prepare", zValidator("json", CompanionTurnResumeSchema), async c => {
-    if (DIRECT_AI_DISABLED) return directAiDisabled(c);
     if (!CompanionIdSchema.safeParse(c.req.param("id")).success) return notFound(c, "Conversation not found.");
     const db = c.env.storage.db;
     const scope = scopeFor(c);
@@ -320,27 +186,14 @@ export const registerCompanionRoutes = (parent: Hono<AppEnv>, dependencies: {
     if (parseJsonArray(previous.questions_json).length && !answers?.length) {
       return apiError(c, "companion_answers_required", "Answer the questions before continuing.", 400);
     }
-    const credentials = await (dependencies.loadCredentials ?? loadDefaultAiModelCredentials)(db, scope.workspaceId, c.env);
+    const { credentials, outputBudgets } = await resolveModel(db, scope.workspaceId, c.env);
     const row = await resumeCompanionTurn(db, scope, previous.id, answers);
     const input = turnInputFromRow(row);
     return c.json(await prepareCompanionTurn({
       db, scope, input, row, credentials,
+      maxOutputTokens: resolveAiModelOutputBudget(outputBudgets, "companionMaxOutputTokens"),
       resume: { response: row.response, answers: answers ?? turnAnswers(row) },
     }));
-  });
-  app.post("/api/v1/companion/turns/:id/proxy", async c => {
-    if (!CompanionIdSchema.safeParse(c.req.param("id")).success) return notFound(c, "Conversation not found.");
-    const db = c.env.storage.db;
-    const scope = scopeFor(c);
-    const row = await getCompanionTurn(db, scope, c.req.param("id"));
-    if (!row) return notFound(c, "Conversation not found.");
-    if (row.status !== "running") return apiError(c, "companion_resume_unavailable", "This request cannot be continued.", 409);
-    const model = await (dependencies.loadModel ?? loadDefaultAiModel)(db, scope.workspaceId, c.env);
-    const input = turnInputFromRow(row);
-    return streamCompanionTurn(c, dependencies, {
-      db, scope, row, input, model,
-      resume: row.response || turnAnswers(row).length ? { response: row.response, answers: turnAnswers(row) } : undefined,
-    });
   });
   app.post("/api/v1/companion/turns/:id/tools", zValidator("json", CompanionToolExecuteSchema), async c => {
     if (!CompanionIdSchema.safeParse(c.req.param("id")).success) return notFound(c, "Conversation not found.");
@@ -433,42 +286,46 @@ export const registerCompanionRoutes = (parent: Hono<AppEnv>, dependencies: {
     return c.json({ memories: await importCompanionMemories(c.env.storage.db, scope, c.req.valid("json").memories, c.req.valid("json").controls) });
   });
 
-  app.post("/api/v1/companion/turns", zValidator("json", CompanionTurnInputSchema), async c => {
-    const input = c.req.valid("json");
-    const db = c.env.storage.db;
-    const scope = scopeFor(c);
-    const duplicate = await getCompanionTurn(db, scope, input.id);
-    if (duplicate) return apiError(c, "companion_request_exists", "This request already exists. Recover it by its ID; it will not be billed again.", 409);
-    const model = await (dependencies.loadModel ?? loadDefaultAiModel)(db, scope.workspaceId, c.env);
-    await listCompanionMemories(db, scope);
-    const expectedRevision = await companionRevision(db, scope);
-    const settings = await getDiscoverySettings(db, scope);
-    input.useMemory = input.useMemory && settings.useMemory === true;
-    const row = await beginCompanionTurn(db, scope, input, model.modelId);
-    if (row.memory_revision !== expectedRevision) {
-      await db.prepare("UPDATE companion_turns SET status = 'cancelled' WHERE id = ? AND workspace_id = ? AND owner_id = ?").bind(row.id, scope.workspaceId, scope.ownerId).run();
-      throw new AppError("companion_context_changed", "Memory settings changed. Retry with current settings.", 409);
+  const cancelTurn = async (db: AppContext["env"]["storage"]["db"], scope: CompanionScope, id: string) => {
+    await db.prepare("UPDATE companion_turns SET status = 'cancelled' WHERE id = ? AND workspace_id = ? AND owner_id = ?")
+      .bind(id, scope.workspaceId, scope.ownerId).run();
+  };
+  const bindTurnAttachments = async (db: AppContext["env"]["storage"]["db"], scope: CompanionScope, turnId: string, ids?: string[]) => {
+    try {
+      await bindCompanionTurnAttachments(db, scope, turnId, ids);
+    } catch (error) {
+      await cancelTurn(db, scope, turnId);
+      throw error;
     }
-    return streamCompanionTurn(c, dependencies, { db, scope, row, input, model });
+  };
+  app.post("/api/v1/companion/attachments", bodyLimit({ maxSize: 7 * 1024 * 1024 }), zValidator("json", AiAttachmentSchema), async c => {
+    return c.json(await storeCompanionAttachment(c.env.storage.db, scopeFor(c), c.req.valid("json")));
   });
   app.post("/api/v1/companion/turns/prepare", zValidator("json", CompanionTurnInputSchema), async c => {
-    if (DIRECT_AI_DISABLED) return directAiDisabled(c);
     const input = c.req.valid("json");
     const db = c.env.storage.db;
     const scope = scopeFor(c);
     const duplicate = await getCompanionTurn(db, scope, input.id);
     if (duplicate) return apiError(c, "companion_request_exists", "This request already exists. Recover it by its ID; it will not be billed again.", 409);
-    const credentials = await (dependencies.loadCredentials ?? loadDefaultAiModelCredentials)(db, scope.workspaceId, c.env);
+    const { credentials, outputBudgets } = await resolveModel(db, scope.workspaceId, c.env);
+    if (input.attachmentIds?.length) {
+      await assertCompanionAttachmentsSupported(db, scope, credentials.provider, input.attachmentIds);
+    }
     await listCompanionMemories(db, scope);
     const expectedRevision = await companionRevision(db, scope);
     const settings = await getDiscoverySettings(db, scope);
     input.useMemory = input.useMemory && settings.useMemory === true;
     const row = await beginCompanionTurn(db, scope, input, credentials.modelId);
     if (row.memory_revision !== expectedRevision) {
-      await db.prepare("UPDATE companion_turns SET status = 'cancelled' WHERE id = ? AND workspace_id = ? AND owner_id = ?").bind(row.id, scope.workspaceId, scope.ownerId).run();
+      await cancelTurn(db, scope, row.id);
       throw new AppError("companion_context_changed", "Memory settings changed. Retry with current settings.", 409);
     }
-    return c.json(await prepareCompanionTurn({ db, scope, input, row, credentials }));
+    await bindTurnAttachments(db, scope, row.id, input.attachmentIds);
+    return c.json(await prepareCompanionTurn({
+      db, scope, input, row, credentials,
+      maxOutputTokens: resolveAiModelOutputBudget(outputBudgets, "companionMaxOutputTokens"),
+    }));
   });
+  for (const path of ["/api/v1/companion/discovery/check", "/api/v1/companion/discovery/check/proxy", "/api/v1/companion/turns", "/api/v1/companion/turns/:id/proxy", "/api/v1/companion/turns/:id/resume"]) app.post(path, c => apiError(c, "ai_client_required", "Update the client to call the model directly.", 410));
   parent.route("/", app);
 };

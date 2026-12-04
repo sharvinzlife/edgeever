@@ -18,6 +18,27 @@ fileAssociations:
     description: Open a Markdown document in EdgeEver
     role: Editor
 asar: true
+compression: maximum
+# Keep only locales matching EdgeEver's shipped UI languages. Include both
+# hyphenated (.pak on Windows/Linux) and underscored (.lproj on macOS) tags.
+electronLanguages:
+  - en
+  - en-US
+  - en-GB
+  - en_GB
+  - zh-CN
+  - zh_CN
+  - zh-TW
+  - zh_TW
+  - ja
+  - pl
+  - ru
+  - es
+  - es-419
+  - es_419
+  - de
+  - fr
+beforePack: ./scripts/prepare-backup-worker.cjs
 # Cross-platform master (1024). macOS uses the prebuilt full ICNS below so Dock
 # always receives ic10/ic14 instead of electron-builder's thin 512-only pack.
 icon: assets/icon.png
@@ -25,12 +46,32 @@ directories:
   output: ../../release/desktop
 files:
   - src/**
+  - build/backup-worker.mjs
+  - build/zip.js.LICENSE
   - package.json
+  # Apply to application code and production dependencies. Keep executable JS,
+  # npm commands (including test.js), node-gyp, schemas and license notices.
+  - "!**/*.{test,spec}.{js,cjs,mjs,ts,cts,mts}"
+  - "!**/{test,tests,__tests__,__mocks__}/**"
+  - "!**/*.map"
+  - "!**/*.d.{ts,cts,mts}"
+  # Zod's standard import/require exports use compiled JS/CJS; src is only
+  # selected by its opt-in @zod/source development condition.
+  - "!**/node_modules/zod/src/**"
+  # Bundled npm only runs install/upgrade commands for ACP adapters, not help/man pages.
+  - "!**/node_modules/npm/docs/**"
+  - "!**/node_modules/npm/man/**"
 extraResources:
+  - from: ../../scripts
+    to: mcp-bridge
+    filter:
+      - edgeever-mcp-stdio.mjs
+      - mcp-http-headers.mjs
   - from: ../web/dist
     to: web
     filter:
       - "**/*"
+      - "!**/*.map"
   - from: assets
     to: tray
     filter:
@@ -54,6 +95,11 @@ mac:
   category: public.app-category.productivity
   icon: assets/icon.icns
   minimumSystemVersion: "13.0"
+  # PlugIns are skipped by the default signer, and afterSign runs too late to notarize.
+  sign: ./scripts/sign-share-extension.cjs
+  extraFiles:
+    - from: share-extension/dist/EdgeEverShare.appex
+      to: PlugIns/EdgeEverShare.appex
   extendInfo:
     NSScreenCaptureUsageDescription: "EdgeEver captures a screenshot and saves it as a note."
   target:
@@ -74,6 +120,7 @@ win:
 nsis:
   oneClick: true
   perMachine: false
+  include: nsis/installer.nsh
 linux:
   category: Utility
   syncDesktopName: true

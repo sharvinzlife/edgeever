@@ -2,6 +2,17 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 
 describe("memo context menu", () => {
+  test("opens link sharing at workspace level without requiring a text editor", () => {
+    const source = readFileSync(new URL("./WorkspaceApp.tsx", import.meta.url), "utf8");
+    const handler = source.slice(source.indexOf("onRequestDocumentAction={(memoId:"), source.indexOf("onCopyMemoToWeChat={"));
+
+    expect(handler).toMatch(/if \(action === "share"\) \{\s*setListShareMemoId\(memoId\);\s*return;/);
+    expect(handler.indexOf('if (action === "share")')).toBeLessThan(handler.indexOf('setRightView("editor")'));
+    expect(source).toContain("{listShareMemoId && (");
+    expect(source).toContain("memoId={listShareMemoId}");
+    expect(source).toContain("if (!open) setListShareMemoId(null)");
+  });
+
   test("uses a Radix submenu for notebook moves so opening the picker does not close the menu", () => {
     const source = readFileSync(new URL("./MemoListPane.tsx", import.meta.url), "utf8");
 
@@ -24,7 +35,7 @@ describe("desktop memo list spacing", () => {
   test("reserves matching desktop scrollbar gutters on both sides", () => {
     const source = readFileSync(new URL("./MemoListPane.tsx", import.meta.url), "utf8");
 
-    expect(source).toContain("lg:px-0 lg:pb-3 lg:[scrollbar-gutter:stable_both-edges]");
+    expect(source).toContain("lg:px-2 lg:py-2 lg:pb-3 lg:[scrollbar-gutter:stable_both-edges]");
   });
 });
 
@@ -59,5 +70,32 @@ describe("desktop bulk move", () => {
     expect(workspaceSource).toContain("canMove={canMoveSelectedMemos}");
     expect(workspaceSource).not.toContain("setSelectionMoveTargetNotebookId(selectedNotebook.id)");
     expect(memoListSource).not.toContain("setMoveTargetNotebookId(notebook.id)");
+  });
+});
+
+describe("desktop list options menu", () => {
+  test("prefixes the list density trigger with the view label like filter and sort", () => {
+    const source = readFileSync(new URL("./MemoListPane.tsx", import.meta.url), "utf8");
+
+    expect(source).toContain('t("memoList.viewTitle", { label: activeListDensityLabel })');
+  });
+
+  test("omits redundant sidebar navigation items and only shows empty trash in trash view", () => {
+    const memoListSource = readFileSync(new URL("./MemoListPane.tsx", import.meta.url), "utf8");
+    const mobileSheetsSource = readFileSync(new URL("./MemoListMobileSheets.tsx", import.meta.url), "utf8");
+    const desktopMenu = memoListSource.split('aria-label={t("memoList.moreActions")}')[1]?.split("</DropdownMenuContent>")[0];
+
+    expect(desktopMenu).toBeDefined();
+    expect(desktopMenu).not.toContain('t("memoList.tags")');
+    expect(desktopMenu).not.toContain('t("memoList.assets")');
+    expect(desktopMenu).not.toContain('t("memoList.trash")');
+    expect(desktopMenu).not.toContain("MCP Token");
+    expect(desktopMenu).toContain('{view === "trash" && (');
+    expect(desktopMenu).toContain('t("memoList.emptyTrash")');
+
+    expect(mobileSheetsSource).not.toContain("MCP Token");
+    expect(mobileSheetsSource).toContain('t("mobileSheets.tags")');
+    expect(mobileSheetsSource).toContain('t("mobileSheets.assets")');
+    expect(mobileSheetsSource).toContain('t("mobileSheets.emptyTrash")');
   });
 });

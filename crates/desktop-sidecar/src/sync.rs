@@ -160,11 +160,11 @@ pub(crate) fn sync_outbox_ack(database: &Connection, params: &Value) -> Result<V
         .get("id")
         .and_then(Value::as_i64)
         .ok_or_else(|| "Missing outbox id".to_owned())?;
-    let (kind, entity_id, current_version): (String, String, i64) = database
+    let (kind, entity_id, payload_json, current_version): (String, String, String, i64) = database
         .query_row(
-            "SELECT kind, entity_id, version FROM _edgeever_sidecar_outbox WHERE id = ?1",
+            "SELECT kind, entity_id, payload_json, version FROM _edgeever_sidecar_outbox WHERE id = ?1",
             [id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .map_err(|e| e.to_string())?;
     let requested_version = params.get("version").and_then(Value::as_i64);
@@ -172,7 +172,7 @@ pub(crate) fn sync_outbox_ack(database: &Connection, params: &Value) -> Result<V
     let remote_memo = params.get("remoteMemo").cloned();
     let remote_notebook = params.get("remoteNotebook").cloned();
     let remote_template = params.get("remoteTemplate").cloned();
-    let temporary_memo_base = if kind == "memo.create" {
+    let temporary_memo_base = if kind == "memo.create" || kind == "memo.merge" {
         memo_value(database, &entity_id, true).ok().map(|memo| {
             (
                 memo.get("revision").and_then(Value::as_i64).unwrap_or(0),
@@ -193,17 +193,28 @@ pub(crate) fn sync_outbox_ack(database: &Connection, params: &Value) -> Result<V
                 .get("contentHash")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let payload_text: String = database
-                .query_row(
-                    "SELECT payload_json FROM _edgeever_sidecar_outbox WHERE id = ?1",
-                    [id],
-                    |row| row.get(0),
-                )
-                .map_err(|e| e.to_string())?;
             let mut payload: Value =
-                serde_json::from_str(&payload_text).unwrap_or_else(|_| json!({}));
+                serde_json::from_str(&payload_json).unwrap_or_else(|_| json!({}));
+            if let Some(table_version) = payload
+                .pointer("/tableAttempt/version")
+                .and_then(Value::as_i64)
+            {
+                if Some(table_version) != requested_version {
+                    return Ok(json!({ "ok": true, "superseded": true, "memo": null }));
+                }
+            }
+            if let Some(object) = payload.as_object_mut() {
+                object.remove("tableAttempt");
+            }
             payload["expectedRevision"] = json!(remote_revision);
             payload["expectedContentHash"] = json!(remote_hash);
+            if payload.get("tableBase").is_some_and(Value::is_object) {
+                payload["tableBase"] = json!({
+                    "title": remote.get("title").and_then(Value::as_str).unwrap_or(""),
+                    "tags": remote.get("tags"),
+                    "contentMarkdown": remote.get("contentMarkdown"),
+                });
+            }
             let tx = database
                 .unchecked_transaction()
                 .map_err(|e| e.to_string())?;
@@ -315,6 +326,13 @@ pub(crate) fn sync_outbox_ack(database: &Connection, params: &Value) -> Result<V
                 if payload.get("temporaryId").and_then(Value::as_str) == Some(entity_id.as_str()) {
                     payload["temporaryId"] = json!(remote_id);
                 }
+                if let Some(memo_ids) = payload.get_mut("memoIds").and_then(Value::as_array_mut) {
+                    for memo_id in memo_ids {
+                        if memo_id.as_str() == Some(entity_id.as_str()) {
+                            *memo_id = json!(remote_id);
+                        }
+                    }
+                }
                 if payload.get("memoId").and_then(Value::as_str) == Some(remote_id.as_str()) {
                     if let Some(revision) = remote.get("revision") {
                         payload["expectedRevision"] = revision.clone();
@@ -322,15 +340,26 @@ pub(crate) fn sync_outbox_ack(database: &Connection, params: &Value) -> Result<V
                     if let Some(hash) = remote.get("contentHash") {
                         payload["expectedContentHash"] = hash.clone();
                     }
+                    if payload.get("tableBase").is_some_and(Value::is_object) {
+                        payload["tableBase"] = json!({
+                            "title": remote.get("title").and_then(Value::as_str).unwrap_or(""),
+                            "tags": remote.get("tags"),
+                            "contentMarkdown": remote.get("contentMarkdown"),
+                        });
+                    }
                 }
                 let next_entity = if outbox_entity == entity_id {
                     remote_id.clone()
                 } else {
                     outbox_entity
                 };
-                database.execute("UPDATE _edgeever_sidecar_outbox SET entity_id = ?1, payload_json = ?2, version = version + 1 WHERE id = ?3", rusqlite::params![next_entity, payload.to_string(), outbox_id]).map_err(|e| e.to_string())?;
+                database.execute("UPDATE _edgeever_sidecar_outbox SET entity_id = ?1, payload_json = ?2, version = version + 1,
+                  status = CASE WHEN status = 'error' AND last_error_code = 'memo_not_found' THEN 'pending' ELSE status END,
+                  retryable = CASE WHEN status = 'error' AND last_error_code = 'memo_not_found' THEN 1 ELSE retryable END,
+                  next_attempt_at = CASE WHEN status = 'error' AND last_error_code = 'memo_not_found' THEN NULL ELSE next_attempt_at END
+                  WHERE id = ?3", rusqlite::params![next_entity, payload.to_string(), outbox_id]).map_err(|e| e.to_string())?;
             }
-            if kind == "memo.create" {
+            if kind == "memo.create" || kind == "memo.merge" {
                 if let Some((temporary_revision, temporary_content_hash)) =
                     temporary_memo_base.as_ref()
                 {
@@ -352,26 +381,39 @@ pub(crate) fn sync_outbox_ack(database: &Connection, params: &Value) -> Result<V
     if kind == "notebook.create" {
         if let Some(remote) = remote_notebook.as_ref() {
             let remote_id = string_param(remote, "id")?;
-            let remote_exists: bool = database
+            let tx = database
+                .unchecked_transaction()
+                .map_err(|e| e.to_string())?;
+            let remote_exists: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM notebooks WHERE id = ?1)",
                     [&remote_id],
                     |row| row.get(0),
                 )
                 .map_err(|e| e.to_string())?;
-            if remote_exists {
-                database
-                    .execute("DELETE FROM notebooks WHERE id = ?1", [&entity_id])
+            if remote_exists && remote_id != entity_id {
+                // The renderer caches the cloud notebook before acknowledging it.
+                // Move notes and children before deleting the local placeholder.
+                tx.execute(
+                    "UPDATE memos SET notebook_id = ?1 WHERE notebook_id = ?2",
+                    rusqlite::params![remote_id, entity_id],
+                )
+                .map_err(|e| e.to_string())?;
+                tx.execute(
+                    "UPDATE notebooks SET parent_id = ?1 WHERE parent_id = ?2",
+                    rusqlite::params![remote_id, entity_id],
+                )
+                .map_err(|e| e.to_string())?;
+                tx.execute("DELETE FROM notebooks WHERE id = ?1", [&entity_id])
                     .map_err(|e| e.to_string())?;
-            } else {
-                database
-                    .execute(
-                        "UPDATE notebooks SET id = ?1 WHERE id = ?2",
-                        rusqlite::params![remote_id, entity_id],
-                    )
-                    .map_err(|e| e.to_string())?;
+            } else if !remote_exists {
+                tx.execute(
+                    "UPDATE notebooks SET id = ?1 WHERE id = ?2",
+                    rusqlite::params![remote_id, entity_id],
+                )
+                .map_err(|e| e.to_string())?;
             }
-            let mut pending = database.prepare("SELECT id, entity_id, payload_json FROM _edgeever_sidecar_outbox WHERE id <> ?1").map_err(|e| e.to_string())?;
+            let mut pending = tx.prepare("SELECT id, entity_id, payload_json FROM _edgeever_sidecar_outbox WHERE id <> ?1").map_err(|e| e.to_string())?;
             let rows: Vec<(i64, String, String)> = pending
                 .query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
                 .map_err(|e| e.to_string())?
@@ -386,6 +428,18 @@ pub(crate) fn sync_outbox_ack(database: &Connection, params: &Value) -> Result<V
                 if payload.get("notebookId").and_then(Value::as_str) == Some(entity_id.as_str()) {
                     payload["notebookId"] = json!(remote_id);
                 }
+                if let Some(notebook_ids) =
+                    payload.get_mut("notebookIds").and_then(Value::as_array_mut)
+                {
+                    for notebook_id in notebook_ids {
+                        if notebook_id.as_str() == Some(entity_id.as_str()) {
+                            *notebook_id = json!(remote_id);
+                        }
+                    }
+                }
+                if payload.get("parentId").and_then(Value::as_str) == Some(entity_id.as_str()) {
+                    payload["parentId"] = json!(remote_id);
+                }
                 if payload.get("temporaryId").and_then(Value::as_str) == Some(entity_id.as_str()) {
                     payload["temporaryId"] = json!(remote_id);
                 }
@@ -394,8 +448,27 @@ pub(crate) fn sync_outbox_ack(database: &Connection, params: &Value) -> Result<V
                 } else {
                     outbox_entity
                 };
-                database.execute("UPDATE _edgeever_sidecar_outbox SET entity_id = ?1, payload_json = ?2, version = version + 1 WHERE id = ?3", rusqlite::params![next_entity, payload.to_string(), outbox_id]).map_err(|e| e.to_string())?;
+                tx.execute("UPDATE _edgeever_sidecar_outbox SET entity_id = ?1, payload_json = ?2, version = version + 1,
+                  status = CASE WHEN status = 'error' AND last_error_code = 'not_found' THEN 'pending' ELSE status END,
+                  retryable = CASE WHEN status = 'error' AND last_error_code = 'not_found' THEN 1 ELSE retryable END,
+                  next_attempt_at = CASE WHEN status = 'error' AND last_error_code = 'not_found' THEN NULL ELSE next_attempt_at END
+                  WHERE id = ?3", rusqlite::params![next_entity, payload.to_string(), outbox_id]).map_err(|e| e.to_string())?;
             }
+            drop(pending);
+            // Commit the remap and acknowledgement together. Otherwise a crash
+            // can leave an already-created notebook queued for another create.
+            let deleted = tx.execute(
+                "DELETE FROM _edgeever_sidecar_outbox WHERE id = ?1 AND (?2 IS NULL OR version = ?2)",
+                rusqlite::params![id, requested_version],
+            ).map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+            return Ok(json!({
+                "ok": true,
+                "superseded": deleted == 0,
+                "memo": remote_memo,
+                "notebook": remote_notebook,
+                "template": remote_template
+            }));
         }
     }
     if kind == "template.create" {
@@ -447,21 +520,80 @@ pub(crate) fn sync_outbox_ack(database: &Connection, params: &Value) -> Result<V
             }
         }
     }
+    let tx = database
+        .unchecked_transaction()
+        .map_err(|e| e.to_string())?;
     let deleted = if let Some(version) = requested_version {
-        database
-            .execute(
-                "DELETE FROM _edgeever_sidecar_outbox WHERE id = ?1 AND version = ?2",
-                rusqlite::params![id, version],
-            )
-            .map_err(|e| e.to_string())?
+        tx.execute(
+            "DELETE FROM _edgeever_sidecar_outbox WHERE id = ?1 AND version = ?2",
+            rusqlite::params![id, version],
+        )
+        .map_err(|e| e.to_string())?
     } else {
-        database
-            .execute("DELETE FROM _edgeever_sidecar_outbox WHERE id = ?1", [id])
+        tx.execute("DELETE FROM _edgeever_sidecar_outbox WHERE id = ?1", [id])
             .map_err(|e| e.to_string())?
     };
+    if deleted == 1
+        && matches!(
+            kind.as_str(),
+            "memo.delete" | "memo.deleteBatch" | "memo.emptyTrash"
+        )
+    {
+        let payload: Value = serde_json::from_str(&payload_json).unwrap_or_else(|_| json!({}));
+        let memo_ids: Vec<&str> = if kind == "memo.delete" {
+            vec![entity_id.as_str()]
+        } else {
+            payload
+                .get("memoIds")
+                .and_then(Value::as_array)
+                .map(|ids| ids.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default()
+        };
+        for memo_id in memo_ids {
+            // Delete only older conflicted edits after the server accepted the
+            // delete. A failed delete must leave its local draft recoverable.
+            tx.execute(
+                "DELETE FROM _edgeever_sidecar_outbox WHERE kind = 'memo.update' AND entity_id = ?1 AND status = 'conflict' AND id < ?2",
+                rusqlite::params![memo_id, id],
+            ).map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(
         json!({ "ok": true, "superseded": deleted == 0, "memo": remote_memo, "notebook": remote_notebook, "template": remote_template }),
     )
+}
+
+pub(crate) fn sync_outbox_remember_table(
+    database: &Connection,
+    params: &Value,
+) -> Result<Value, String> {
+    let id = params
+        .get("id")
+        .and_then(Value::as_i64)
+        .ok_or("Missing outbox id")?;
+    let version = params
+        .get("version")
+        .and_then(Value::as_i64)
+        .ok_or("Missing outbox version")?;
+    let draft = params
+        .get("draft")
+        .filter(|draft| draft.is_object())
+        .ok_or("Missing table draft")?;
+    let updated = database
+        .execute(
+            "UPDATE _edgeever_sidecar_outbox
+         SET payload_json = json_set(payload_json, '$.tableAttempt', json(?1))
+         WHERE id = ?2 AND version = ?3 AND kind = 'memo.update'
+           AND json_type(payload_json, '$.tableAttempt') IS NULL",
+            rusqlite::params![
+                json!({ "version": version, "draft": draft }).to_string(),
+                id,
+                version
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(json!({ "remembered": updated == 1 }))
 }
 
 pub(crate) fn sync_outbox_fail(database: &Connection, params: &Value) -> Result<Value, String> {
@@ -485,9 +617,9 @@ pub(crate) fn sync_outbox_fail(database: &Connection, params: &Value) -> Result<
         .unwrap_or(true);
     let next_attempt_at = params.get("nextAttemptAt").and_then(Value::as_str);
     let updated = if let Some(version) = params.get("version").and_then(Value::as_i64) {
-        database.execute("UPDATE _edgeever_sidecar_outbox SET status = ?1, attempt_count = attempt_count + 1, last_error = ?2, last_error_code = ?3, retryable = ?4, next_attempt_at = ?5, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?6 AND version = ?7", rusqlite::params![status, error, error_code, retryable, next_attempt_at, id, version]).map_err(|e| e.to_string())?
+        database.execute("UPDATE _edgeever_sidecar_outbox SET status = ?1, payload_json = CASE WHEN ?1 = 'conflict' THEN json_remove(payload_json, '$.tableAttempt') ELSE payload_json END, attempt_count = attempt_count + 1, last_error = ?2, last_error_code = ?3, retryable = ?4, next_attempt_at = ?5, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?6 AND version = ?7", rusqlite::params![status, error, error_code, retryable, next_attempt_at, id, version]).map_err(|e| e.to_string())?
     } else {
-        database.execute("UPDATE _edgeever_sidecar_outbox SET status = ?1, attempt_count = attempt_count + 1, last_error = ?2, last_error_code = ?3, retryable = ?4, next_attempt_at = ?5, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?6", rusqlite::params![status, error, error_code, retryable, next_attempt_at, id]).map_err(|e| e.to_string())?
+        database.execute("UPDATE _edgeever_sidecar_outbox SET status = ?1, payload_json = CASE WHEN ?1 = 'conflict' THEN json_remove(payload_json, '$.tableAttempt') ELSE payload_json END, attempt_count = attempt_count + 1, last_error = ?2, last_error_code = ?3, retryable = ?4, next_attempt_at = ?5, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?6", rusqlite::params![status, error, error_code, retryable, next_attempt_at, id]).map_err(|e| e.to_string())?
     };
     Ok(json!({ "ok": true, "superseded": updated == 0 }))
 }
@@ -723,7 +855,7 @@ fn ensure_active_inbox(tx: &Transaction<'_>) -> Result<String, String> {
     Ok("nb_inbox".to_owned())
 }
 
-fn resolve_sync_notebook_id(
+pub(crate) fn resolve_active_notebook_id(
     tx: &Transaction<'_>,
     requested_notebook_id: &str,
 ) -> Result<String, String> {
@@ -831,7 +963,7 @@ fn apply_one_sync_change(
             && active_inbox_exists_except(tx, &entity_id)?
             && !notebook_is_active(tx, &entity_id)?;
         let is_deleted = i64::from(keep_inactive);
-        tx.execute("INSERT INTO notebooks (id, parent_id, name, slug, icon, color, sort_order, created_at, updated_at, is_deleted, deleted_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, CASE WHEN ?10 = 1 THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE NULL END) ON CONFLICT(id) DO UPDATE SET parent_id=excluded.parent_id, name=excluded.name, slug=excluded.slug, icon=excluded.icon, color=excluded.color, sort_order=excluded.sort_order, updated_at=excluded.updated_at, is_deleted=excluded.is_deleted, deleted_at=excluded.deleted_at", rusqlite::params![entity_id, parent_id, string_param(notebook, "name")?, slug, notebook.get("icon").and_then(Value::as_str), notebook.get("color").and_then(Value::as_str), notebook.get("sortOrder").and_then(Value::as_i64).unwrap_or(0), string_param(notebook, "createdAt")?, string_param(notebook, "updatedAt")?, is_deleted]).map_err(|e| e.to_string())?;
+        tx.execute("INSERT INTO notebooks (id, parent_id, name, slug, icon, color, sort_order, created_at, updated_at, is_deleted, deleted_at, color_target, is_bold, icon_inverted, text_color, row_inverted) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, CASE WHEN ?10 = 1 THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE NULL END, ?11, ?12, ?13, ?14, ?15) ON CONFLICT(id) DO UPDATE SET parent_id=excluded.parent_id, name=excluded.name, slug=excluded.slug, icon=excluded.icon, color=excluded.color, color_target=excluded.color_target, is_bold=excluded.is_bold, icon_inverted=excluded.icon_inverted, row_inverted=excluded.row_inverted, text_color=excluded.text_color, sort_order=excluded.sort_order, updated_at=excluded.updated_at, is_deleted=excluded.is_deleted, deleted_at=excluded.deleted_at", rusqlite::params![entity_id, parent_id, string_param(notebook, "name")?, slug, notebook.get("icon").and_then(Value::as_str), notebook.get("color").and_then(Value::as_str), notebook.get("sortOrder").and_then(Value::as_i64).unwrap_or(0), string_param(notebook, "createdAt")?, string_param(notebook, "updatedAt")?, is_deleted, notebook.get("colorTarget").and_then(Value::as_str).unwrap_or("icon"), i64::from(notebook.get("isBold").and_then(Value::as_bool).unwrap_or(false)), i64::from(notebook.get("iconInverted").and_then(Value::as_bool).unwrap_or(false)), notebook.get("textColor").and_then(Value::as_str), i64::from(notebook.get("rowInverted").and_then(Value::as_bool).unwrap_or(false))]).map_err(|e| e.to_string())?;
         return Ok(());
     }
     if operation == "delete" {
@@ -874,9 +1006,9 @@ fn apply_one_sync_change(
         .cloned()
         .unwrap_or_else(|| json!({"type":"doc","content":[]}));
     let requested_notebook_id = string_param(memo, "notebookId")?;
-    let notebook_id = resolve_sync_notebook_id(tx, &requested_notebook_id)?;
+    let notebook_id = resolve_active_notebook_id(tx, &requested_notebook_id)?;
     tx.execute("INSERT INTO memos (id, notebook_id, title, excerpt, tags_json, is_pinned, is_archived, is_deleted, source_memo_ids, merge_source_count, merged_into_memo_id, created_at, updated_at, deleted_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) ON CONFLICT(id) DO UPDATE SET notebook_id=excluded.notebook_id, title=excluded.title, excerpt=excluded.excerpt, tags_json=excluded.tags_json, is_pinned=excluded.is_pinned, is_archived=excluded.is_archived, is_deleted=excluded.is_deleted, source_memo_ids=excluded.source_memo_ids, merge_source_count=excluded.merge_source_count, merged_into_memo_id=excluded.merged_into_memo_id, updated_at=excluded.updated_at, deleted_at=excluded.deleted_at", rusqlite::params![entity_id, notebook_id, memo.get("title").and_then(Value::as_str), string_param(memo, "excerpt")?, tags, memo.get("isPinned").and_then(Value::as_bool).unwrap_or(false) as i64, memo.get("isArchived").and_then(Value::as_bool).unwrap_or(false) as i64, memo.get("isDeleted").and_then(Value::as_bool).unwrap_or(false) as i64, source_ids, memo.get("mergeSourceCount").and_then(Value::as_i64).unwrap_or(0), merge_target, string_param(memo, "createdAt")?, string_param(memo, "updatedAt")?, memo.get("deletedAt").and_then(Value::as_str)]).map_err(|e| e.to_string())?;
-    tx.execute("INSERT INTO memo_contents (memo_id, content_json, content_markdown, content_text, content_hash, revision) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(memo_id) DO UPDATE SET content_json=excluded.content_json, content_markdown=excluded.content_markdown, content_text=excluded.content_text, content_hash=excluded.content_hash, revision=excluded.revision, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')", rusqlite::params![entity_id, content_json.to_string(), string_param(memo, "contentMarkdown")?, string_param(memo, "contentText")?, string_param(memo, "contentHash")?, memo.get("revision").and_then(Value::as_i64).unwrap_or(0)]).map_err(|e| e.to_string())?;
+    tx.execute("INSERT INTO memo_contents (memo_id, content_json, content_markdown, content_text, content_hash, revision, shared_table_revision) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(memo_id) DO UPDATE SET content_json=excluded.content_json, content_markdown=excluded.content_markdown, content_text=excluded.content_text, content_hash=excluded.content_hash, revision=excluded.revision, shared_table_revision=excluded.shared_table_revision, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')", rusqlite::params![entity_id, content_json.to_string(), string_param(memo, "contentMarkdown")?, string_param(memo, "contentText")?, string_param(memo, "contentHash")?, memo.get("revision").and_then(Value::as_i64).unwrap_or(0), memo.get("sharedTableRevision").and_then(Value::as_i64)]).map_err(|e| e.to_string())?;
     for source_id in source_memo_ids.iter().filter_map(Value::as_str) {
         tx.execute(
             "UPDATE memos SET merged_into_memo_id = ?1 WHERE id = ?2",

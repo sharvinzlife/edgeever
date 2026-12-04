@@ -4,14 +4,19 @@ import { readFileSync } from "node:fs";
 const globals = readFileSync(new URL("./globals.css", import.meta.url), "utf8");
 
 describe("image gallery layout", () => {
-  test("reserves a wrapping toolbar row instead of overlaying image controls", () => {
+  test("lets collision positioning place the wrapping toolbar and honors its visibility state", () => {
     const toolbar = globals.match(/\.ProseMirror \.edgeever-image-gallery__toolbar \{([^}]+)\}/)?.[1];
-    expect(toolbar).toContain("position: relative;");
+    expect(toolbar).toContain("position: absolute;");
+    expect(toolbar).not.toContain("bottom: 100%;");
     expect(toolbar).toContain("flex-wrap: wrap;");
     expect(toolbar).toContain("max-width: 100%;");
-    expect(toolbar).toContain("margin-bottom: 0.5rem;");
-    expect(toolbar).not.toContain("position: absolute");
+    expect(toolbar).not.toContain("margin-bottom:");
+    expect(toolbar).toContain("visibility: hidden;");
+    expect(toolbar).toContain("pointer-events: none;");
     expect(toolbar).not.toContain("opacity: 0");
+    expect(globals).toMatch(
+      /\.ProseMirror \.edgeever-image-gallery__toolbar\[data-visible="true"\] \{\s*visibility: visible;\s*pointer-events: auto;/,
+    );
   });
 
   test("fills React image node grid cells without exposing a persistent background", () => {

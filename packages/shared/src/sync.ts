@@ -11,6 +11,7 @@ export type SyncChange = {
   operation: SyncOperation;
   notebook: Notebook | null;
   memo: MemoDetail | null;
+  tableRecords?: true;
 };
 
 export type SyncBootstrapResponse = {
@@ -18,7 +19,8 @@ export type SyncBootstrapResponse = {
   memos: MemoDetail[];
   snapshotCursor: number;
   syncIdentity?: string;
-  totalCount: number;
+  /** Omitted on continuation pages requested with includeMetadata=0. */
+  totalCount?: number;
   nextAfterId: string | null;
 };
 

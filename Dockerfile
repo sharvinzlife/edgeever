@@ -1,5 +1,8 @@
 # syntax=docker/dockerfile:1.7
-FROM oven/bun:1.3.14-alpine AS manifests
+# The web bundle and self-hosted server are plain JavaScript. Build them on the
+# runner's own architecture. QEMU arm64 hangs in Vite until the publish job hits
+# its timeout. The runtime image below still follows the target architecture.
+FROM --platform=$BUILDPLATFORM oven/bun:1.3.14-alpine AS manifests
 WORKDIR /app
 
 COPY package.json bun.lock bunfig.toml ./
@@ -10,6 +13,7 @@ COPY apps/mobile/package.json apps/mobile/package.json
 COPY apps/site/package.json apps/site/package.json
 COPY apps/web/package.json apps/web/package.json
 COPY packages/client/package.json packages/client/package.json
+COPY packages/image-host/package.json packages/image-host/package.json
 COPY packages/plugin-api/package.json packages/plugin-api/package.json
 COPY packages/public-network/package.json packages/public-network/package.json
 COPY packages/shared/package.json packages/shared/package.json
@@ -24,20 +28,36 @@ RUN bun install --frozen-lockfile \
   --filter @edgeever/web
 
 FROM dependencies AS build
+# Only stale template previews need the build browser; it stays out of runtime.
+RUN apk add --no-cache chromium nodejs
+ENV EDGE_EVER_POSTER_CHROME_EXECUTABLE=/usr/bin/chromium
 COPY apps/api apps/api
 COPY apps/web apps/web
 COPY packages packages
 COPY docs docs
 COPY release-summary.json release-summary.json
-COPY scripts/self-hosted-config.mjs scripts/self-hosted-secrets.mjs scripts/self-hosted-server.mjs scripts/og-preview.mjs scripts/
-COPY tsconfig.json tailwind.config.ts ./
-RUN bun run build:web && bun run build:self-hosted
+COPY scripts/self-hosted-config.mjs scripts/self-hosted-secrets.mjs scripts/self-hosted-server.mjs scripts/self-hosted-poster-render-events.mjs scripts/prepare-poster-thumbnails.mjs scripts/prepare-poster-thumbnails.d.mts scripts/
+COPY scripts/self-hosted-static.mjs scripts/precompress-self-hosted-assets.mjs scripts/
+COPY scripts/self-hosted-stage-stable-assets.mjs scripts/
+COPY tests/browser/poster-thumbnail-generator.html tests/browser/poster-thumbnail-generator.ts tests/browser/
+COPY tsconfig.json ./
+RUN bun run build:web && bun scripts/precompress-self-hosted-assets.mjs && bun run build:self-hosted
+RUN bun scripts/self-hosted-stage-stable-assets.mjs apps/web/dist /app/web-stable
 
 FROM oven/bun:1.3.14-alpine AS runtime
 WORKDIR /app
 ARG EDGE_EVER_BUILD_ID=unknown
+# Image build metadata for System information. Self-built images leave these
+# empty, which the instance reports as unknown. They describe how the image was
+# produced, not how it was deployed; set EDGE_EVER_DEPLOYMENT_* at runtime for that.
+ARG EDGE_EVER_BUILD_CREATED_AT=
+ARG EDGE_EVER_BUILD_TRIGGER=
+ARG EDGE_EVER_BUILD_METHOD=
 ENV NODE_ENV=production \
     EDGE_EVER_BUILD_ID=${EDGE_EVER_BUILD_ID} \
+    EDGE_EVER_BUILD_CREATED_AT=${EDGE_EVER_BUILD_CREATED_AT} \
+    EDGE_EVER_BUILD_TRIGGER=${EDGE_EVER_BUILD_TRIGGER} \
+    EDGE_EVER_BUILD_METHOD=${EDGE_EVER_BUILD_METHOD} \
     EDGE_EVER_DATA_DIR=/data \
     EDGE_EVER_WEB_DIR=/app/apps/web/dist \
     PORT=8787
@@ -46,16 +66,15 @@ LABEL org.opencontainers.image.title="EdgeEver" \
       org.opencontainers.image.description="Self-hosted notes and knowledge management" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 
-# libvips CLI, for the preview-sized og:image derivatives served by
-# /api/public/shares/:token/resources/:id/preview. An Alpine package rather than
-# `sharp` because this stage ships one bundled server file and no npm dependency
-# tree at all, so a native npm module could not be loaded here. Pinned to match
-# the pinned Alpine base (3.22) — `vips-tools` is built for musl and aarch64,
-# which the on-host OCI build needs.
+# libvips builds the og:image preview derivative (image-preview.ts). The runtime
+# stage ships a single bundled server with no installed packages, so a native npm
+# module could not load here; an Alpine package adds a real binary instead.
+# Pinned to the base image's vips 8.16.1 so a rebuild cannot drift under it.
 RUN apk add --no-cache vips-tools=8.16.1-r0
 
 COPY --from=build /app/dist/self-hosted/self-hosted-server.js ./scripts/self-hosted-server.js
-COPY --from=build /app/apps/web/dist ./apps/web/dist
+COPY --link --from=build /app/web-stable /app/apps/web/dist
+COPY --link --from=build /app/apps/web/dist /app/apps/web/dist
 COPY migrations ./migrations
 COPY LICENSE ./LICENSE
 

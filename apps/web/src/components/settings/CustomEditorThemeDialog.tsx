@@ -11,17 +11,19 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { sanitizeAndScopeCss } from "@/lib/css-sandbox";
+import { createClientUuid } from "@/lib/client-id";
 import {
   CustomEditorThemeFileError,
   DEFAULT_CUSTOM_LIGHT_COLORS,
   DEFAULT_CUSTOM_DARK_COLORS,
   MAX_CUSTOM_EDITOR_THEME_FILE_BYTES,
   customEditorThemeFileName,
+  customEditorThemeManifestFileName,
   getEditorThemeContrastIssues,
   isValidThemeColors,
   parseCustomEditorThemeFile,
   serializeCustomEditorTheme,
+  serializeCustomEditorThemeAsManifest,
   type CustomEditorTheme,
   type ThemeColors,
 } from "@/lib/custom-editor-theme";
@@ -106,7 +108,7 @@ export const CustomEditorThemeDialog = ({
         throw new CustomEditorThemeFileError("fileTooLarge", "Editor theme file is too large.");
       }
       const imported = parseCustomEditorThemeFile(await file.text());
-      setDraft({ id: `custom-${crypto.randomUUID()}`, ...imported });
+      setDraft({ id: `custom-${createClientUuid()}`, ...imported });
       setActiveMode("light");
     } catch (error) {
       setImportError(describeImportError(error));
@@ -126,6 +128,17 @@ export const CustomEditorThemeDialog = ({
     window.setTimeout(() => URL.revokeObjectURL(url), 0);
   };
 
+  const handleExportManifest = () => {
+    const url = URL.createObjectURL(new Blob([serializeCustomEditorThemeAsManifest(draft)], { type: "application/json;charset=utf-8" }));
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = customEditorThemeManifestFileName(draft.name);
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+  };
+
   const handleReset = () => {
     setDraft((current) => ({
       ...current,
@@ -139,7 +152,7 @@ export const CustomEditorThemeDialog = ({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-[440px] sm:max-w-[500px] max-h-[95vh] overflow-y-auto p-5">
         <DialogHeader className="space-y-1">
-          <DialogTitle className="text-base">{t("settings.customEditorTheme.title")}</DialogTitle>
+          <DialogTitle>{t("settings.customEditorTheme.title")}</DialogTitle>
           <DialogDescription className="text-xs">{t("settings.customEditorTheme.description")}</DialogDescription>
         </DialogHeader>
         <div className="grid gap-3 mt-1.5">
@@ -161,7 +174,7 @@ export const CustomEditorThemeDialog = ({
               onClick={() => setActiveMode("light")}
               className={`flex flex-1 items-center justify-center gap-1.5 rounded-md py-1 text-xs font-medium transition-all ${
                 activeMode === "light"
-                  ? "bg-card text-emerald-800 shadow-sm"
+                  ? "bg-card font-semibold text-slate-950 shadow-sm"
                   : "text-slate-500 hover:text-slate-800"
               }`}
             >
@@ -173,7 +186,7 @@ export const CustomEditorThemeDialog = ({
               onClick={() => setActiveMode("dark")}
               className={`flex flex-1 items-center justify-center gap-1.5 rounded-md py-1 text-xs font-medium transition-all ${
                 activeMode === "dark"
-                  ? "bg-card text-emerald-800 shadow-sm"
+                  ? "bg-card font-semibold text-slate-950 shadow-sm"
                   : "text-slate-500 hover:text-slate-800"
               }`}
             >
@@ -200,14 +213,14 @@ export const CustomEditorThemeDialog = ({
                     aria-label={t(labelKey)}
                     onChange={(event) => updateColor(key as keyof ThemeColors, event.target.value)}
                     maxLength={7}
-                    className="h-7 w-20 px-1.5 font-mono text-[11px]"
+                    className="h-7 w-20 px-1.5 font-mono text-xs"
                   />
                 </div>
               </div>
             ))}
           </div>
           {activeContrastIssues.length > 0 ? (
-            <p className="rounded-md bg-amber-50 px-2.5 py-2 text-[11px] leading-4 text-amber-800">
+            <p className="rounded-md bg-amber-50 px-2.5 py-2 text-xs leading-4 text-amber-800">
               {t("settings.customEditorTheme.contrastWarning", {
                 mode: t(`settings.customEditorTheme.modes.${activeMode}`),
                 fields: new Intl.ListFormat(i18n.resolvedLanguage ?? i18n.language, { type: "conjunction" })
@@ -215,19 +228,7 @@ export const CustomEditorThemeDialog = ({
               })}
             </p>
           ) : null}
-          {importError ? <p className="rounded-md bg-red-50 px-2.5 py-2 text-[11px] leading-4 text-red-700" role="alert">{importError}</p> : null}
-
-          {/* Custom CSS Textarea */}
-          <label className="grid gap-1 text-xs font-semibold text-slate-700">
-            {t("settings.customEditorTheme.customCss", "Custom CSS (高级自定义样式表)")}
-            <textarea
-              value={draft.customCss || ""}
-              onChange={(event) => setDraft((current) => ({ ...current, customCss: event.target.value }))}
-              placeholder="e.g. h1 { font-style: italic; } blockquote { border-radius: 6px; }"
-              className="min-h-[72px] w-full rounded-md border border-slate-200 bg-card p-2 font-mono text-[11px] focus:border-emerald-500 focus:outline-none"
-              maxLength={2000}
-            />
-          </label>
+          {importError ? <p className="rounded-md bg-red-50 px-2.5 py-2 text-xs leading-4 text-red-700" role="alert">{importError}</p> : null}
 
           {/* Preview Panel */}
           <div
@@ -244,9 +245,6 @@ export const CustomEditorThemeDialog = ({
                 padding: "0.75rem",
               }}
             >
-              {draft.customCss && (
-                <style dangerouslySetInnerHTML={{ __html: sanitizeAndScopeCss(draft.customCss) }} />
-              )}
               <div className="text-sm font-semibold mb-0.5" style={{ color: activeColors.heading }}>
                 {t("settings.customEditorTheme.previewTitle")}
               </div>
@@ -294,6 +292,10 @@ export const CustomEditorThemeDialog = ({
             <Button variant="ghost" size="sm" className="h-8 px-2.5 text-xs text-slate-500 hover:text-slate-800" disabled={!valid} onClick={handleExport}>
               <Download className="h-3.5 w-3.5 mr-1" />
               {t("settings.customEditorTheme.export")}
+            </Button>
+            <Button variant="ghost" size="sm" className="h-8 px-2.5 text-xs text-slate-500 hover:text-slate-800" disabled={!valid} onClick={handleExportManifest}>
+              <Download className="h-3.5 w-3.5 mr-1" />
+              {t("settings.customEditorTheme.exportManifest")}
             </Button>
             <input
               ref={fileInputRef}

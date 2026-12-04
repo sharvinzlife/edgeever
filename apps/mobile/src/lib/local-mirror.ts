@@ -1,4 +1,4 @@
-import type { createEdgeEverClient, ListMemosResponse, MemoFilterMode, MemoSortMode } from "@edgeever/client";
+import type { createMobileEdgeEverClient, ListMemosResponse, MemoFilterMode, MemoSortMode } from "@edgeever/client/mobile";
 import {
   hasSyncStateReset,
   isSyncMetadataInitialized,
@@ -7,8 +7,9 @@ import {
   type MemoSummary,
   type Notebook,
   type TagSummary,
-} from "@edgeever/shared";
+} from "@edgeever/shared/mobile-native";
 import * as SQLite from "expo-sqlite";
+import { serializeMobileDatabaseWrites } from "./mobile-database-access";
 import { filterLocalMemosByExactTag, summarizeMobileTags } from "./mobile-tags";
 
 const DATABASE_NAME = "edgeever-mobile.db";
@@ -16,7 +17,7 @@ const BOOTSTRAP_PAGE_SIZE = 200;
 const BOOTSTRAP_WRITE_BATCH_SIZE = 50;
 const CHANGE_PAGE_SIZE = 200;
 
-let databasePromise: Promise<SQLite.SQLiteDatabase> | null = null;
+let databasePromise: Promise<ReturnType<typeof serializeMobileDatabaseWrites>> | null = null;
 const syncPromises = new Map<string, Promise<number>>();
 
 type StoredMemoRow = { data_json: string };
@@ -84,6 +85,11 @@ export const listLocalNotebooks = async (scope: string): Promise<{ notebooks: No
   };
 };
 
+export const upsertLocalNotebook = async (scope: string, notebook: Notebook) => {
+  const db = await getDatabase();
+  await upsertNotebook(db, scope, notebook);
+};
+
 export const listLocalTags = async (scope: string): Promise<{ tags: TagSummary[] }> => {
   const db = await getDatabase();
   const rows = await db.getAllAsync<StoredMemoRow>(
@@ -127,11 +133,17 @@ export const listLocalMemos = async (scope: string, params: LocalMemoListParams)
 
   const orderBy = params.trash
     ? "deleted_at DESC, id DESC"
-    : params.sort === "created-desc"
-      ? "is_pinned DESC, created_at DESC, id DESC"
-      : params.sort === "title-asc"
-        ? "is_pinned DESC, title COLLATE NOCASE ASC, updated_at DESC, id DESC"
-        : "is_pinned DESC, updated_at DESC, id DESC";
+    : params.sort === "updated-asc"
+      ? "is_pinned DESC, updated_at ASC, id ASC"
+      : params.sort === "created-desc"
+        ? "is_pinned DESC, created_at DESC, id DESC"
+        : params.sort === "created-asc"
+          ? "is_pinned DESC, created_at ASC, id ASC"
+          : params.sort === "title-asc"
+            ? "is_pinned DESC, title COLLATE NOCASE ASC, updated_at DESC, id DESC"
+            : params.sort === "title-desc"
+              ? "is_pinned DESC, title COLLATE NOCASE DESC, updated_at DESC, id DESC"
+              : "is_pinned DESC, updated_at DESC, id DESC";
   const tag = params.tag?.trim() ?? "";
   const limit = params.limit ?? 50;
   const offset = Math.max(0, params.offset ?? 0);
@@ -246,7 +258,7 @@ export const replaceLocalMemoId = async (scope: string, temporaryId: string, mem
 };
 
 export const syncMobileLocalMirror = async (
-  client: ReturnType<typeof createEdgeEverClient>,
+  client: ReturnType<typeof createMobileEdgeEverClient>,
   scope: string,
   options: MobileLocalMirrorSyncOptions = {}
 ) => {
@@ -262,7 +274,7 @@ export const syncMobileLocalMirror = async (
 };
 
 const performMobileLocalMirrorSync = async (
-  client: ReturnType<typeof createEdgeEverClient>,
+  client: ReturnType<typeof createMobileEdgeEverClient>,
   scope: string,
   options: MobileLocalMirrorSyncOptions = {}
 ) => {
@@ -282,6 +294,7 @@ const performMobileLocalMirrorSync = async (
     let afterId: string | null = null;
     let loadedCount = 0;
     let snapshotCursor = 0;
+    let snapshotTotalCount = 0;
     let snapshotIdentity = "legacy";
     await db.withExclusiveTransactionAsync(async (tx) => {
       await tx.runAsync(`DELETE FROM mobile_notebooks WHERE scope = ?`, scope);
@@ -294,6 +307,7 @@ const performMobileLocalMirrorSync = async (
       const page = await client.getMobileSyncBootstrapPage(afterId, BOOTSTRAP_PAGE_SIZE);
       if (afterId === null) {
         snapshotCursor = page.snapshotCursor;
+        snapshotTotalCount = page.totalCount ?? 0;
         snapshotIdentity = page.syncIdentity || "legacy";
       }
       const writeBatches = splitSyncBootstrapWriteBatches(page.memos, BOOTSTRAP_WRITE_BATCH_SIZE);
@@ -309,7 +323,7 @@ const performMobileLocalMirrorSync = async (
           }
         });
         loadedCount += memos.length;
-        await options.onBootstrapProgress?.({ loadedCount, totalCount: page.totalCount });
+        await options.onBootstrapProgress?.({ loadedCount, totalCount: page.totalCount ?? snapshotTotalCount });
       }
       if (page.nextAfterId === null) {
         break;
@@ -381,12 +395,12 @@ const getDatabase = async () => {
         PRIMARY KEY (scope, temporary_id)
       );
     `);
-    return db;
+    return serializeMobileDatabaseWrites(db);
   });
   return databasePromise;
 };
 
-const upsertNotebook = (db: SQLite.SQLiteDatabase, scope: string, notebook: Notebook) =>
+const upsertNotebook = (db: Pick<SQLite.SQLiteDatabase, "runAsync">, scope: string, notebook: Notebook) =>
   db.runAsync(
     `INSERT OR REPLACE INTO mobile_notebooks (scope, id, name, sort_order, data_json) VALUES (?, ?, ?, ?, ?)`,
     scope,
@@ -396,7 +410,7 @@ const upsertNotebook = (db: SQLite.SQLiteDatabase, scope: string, notebook: Note
     JSON.stringify(notebook)
   );
 
-const upsertMemo = (db: SQLite.SQLiteDatabase, scope: string, memo: MemoDetail) =>
+const upsertMemo = (db: Pick<SQLite.SQLiteDatabase, "runAsync">, scope: string, memo: MemoDetail) =>
   db.runAsync(
     `INSERT OR REPLACE INTO mobile_memos
       (scope, id, notebook_id, title, content_text, tags_text, is_pinned, is_deleted, created_at, updated_at, deleted_at, data_json)
@@ -415,14 +429,14 @@ const upsertMemo = (db: SQLite.SQLiteDatabase, scope: string, memo: MemoDetail) 
     JSON.stringify(memo)
   );
 
-const setCursor = (db: SQLite.SQLiteDatabase, scope: string, cursor: number) =>
+const setCursor = (db: Pick<SQLite.SQLiteDatabase, "runAsync">, scope: string, cursor: number) =>
   db.runAsync(
     `INSERT OR REPLACE INTO mobile_sync_meta (scope, key, value) VALUES (?, 'cursor', ?)`,
     scope,
     String(cursor)
   );
 
-const setSyncIdentity = (db: SQLite.SQLiteDatabase, scope: string, identity: string) =>
+const setSyncIdentity = (db: Pick<SQLite.SQLiteDatabase, "runAsync">, scope: string, identity: string) =>
   db.runAsync(
     `INSERT OR REPLACE INTO mobile_sync_meta (scope, key, value) VALUES (?, 'identity', ?)`,
     scope,

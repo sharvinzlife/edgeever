@@ -14,11 +14,14 @@ on:
       - main
     paths:
       - "apps/mobile/**"
+      - "apps/desktop/src/main/wechat-chat-transcript.cjs"
+      - "assets/brand/edgeever-icon.svg"
       - "packages/client/**"
       - "packages/shared/**"
       - "bun.lock"
       - ".github/workflows/mobile-build.yml"
       - "scripts/build-android-local.sh"
+      - "scripts/prepare-mobile-icons.mjs"
       - "scripts/verify-android-apk-signature.mjs"
       - "scripts/download-play-universal-apk.mjs"
 
@@ -68,7 +71,16 @@ jobs:
         uses: oven-sh/setup-bun@v2
 
       - name: Install release validation dependencies
-        run: bun install --frozen-lockfile
+        run: |
+          for attempt in 1 2 3; do
+            if bun install --frozen-lockfile; then
+              exit 0
+            fi
+            if [[ "$attempt" = "3" ]]; then
+              exit 1
+            fi
+            sleep "$((15 * attempt))"
+          done
 
       - name: Run full project regression tests
         run: bun run test
@@ -116,11 +128,11 @@ jobs:
             fi
           fi
 
+          # `gh release view --json assets` stays empty after a draft is published.
+          # The API URL is addressed by release id and still lists the uploads.
+          release_api="$(gh release view "$CURRENT_TAG" --repo "$GITHUB_REPOSITORY" --json apiUrl --jq .apiUrl)"
           mapfile -t current_assets < <(
-            gh release view "$CURRENT_TAG" \
-              --repo "$GITHUB_REPOSITORY" \
-              --json assets \
-              --jq '.assets[].name'
+            gh api "$release_api" --jq '.assets[].name'
           )
           asset_ready="$(
             printf '%s\n' "${current_assets[@]}" |
@@ -141,10 +153,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p "$RUNNER_TEMP/native-assets"
-          gh release download "$CURRENT_TAG" \
+          node scripts/download-release-assets.mjs \
             --repo "$GITHUB_REPOSITORY" \
-            --pattern 'edgeever-android-v*-arm64-v8a.apk' \
-            --dir "$RUNNER_TEMP/native-assets"
+            --tag "$CURRENT_TAG" \
+            --dir "$RUNNER_TEMP/native-assets" \
+            --pattern 'edgeever-android-v*-arm64-v8a.apk'
           apk_path="$(find "$RUNNER_TEMP/native-assets" -type f -name 'edgeever-android-v*-arm64-v8a.apk' -print -quit)"
           test -n "$apk_path"
           test -n "$ANDROID_PLAY_APP_SIGNER_SHA256"
@@ -235,7 +248,16 @@ jobs:
           clean: true
 
       - name: Install dependencies
-        run: bun install --frozen-lockfile
+        run: |
+          for attempt in 1 2 3; do
+            if bun install --frozen-lockfile; then
+              exit 0
+            fi
+            if [[ "$attempt" = "3" ]]; then
+              exit 1
+            fi
+            sleep "$((15 * attempt))"
+          done
 
       - name: Check Expo dependencies
         run: |

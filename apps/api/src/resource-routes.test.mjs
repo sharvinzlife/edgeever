@@ -1,6 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Hono } from "hono";
+import { fetchEdgeEverApp } from "./index.ts";
 import { registerResourceRoutes } from "./resource-routes.ts";
+import { createSelfHostedStorageAdapter } from "./self-hosted-storage-adapter.ts";
 
 const resourceRow = {
   id: "res_1",
@@ -114,6 +120,32 @@ describe("resource route contracts", () => {
     expect(await response.json()).toMatchObject({ error: { code: "forbidden" } });
   });
 
+  test("lets a memo writer attach an image without the attachment-management scope", async () => {
+    const form = new FormData();
+    form.append("file", new File([Uint8Array.of(0xff, 0xd8, 0xff)], "cat.jpg", { type: "image/jpeg" }));
+    let uploaded = null;
+    const response = await createApp(
+      { ...agentAuth, scopes: ["write:memos"] },
+      async () => null,
+      {
+        getMemoDetail: async () => ({ id: "memo_1" }),
+        createImageResource: async (_context, input) => {
+          uploaded = input;
+          return { id: "res_1" };
+        },
+      },
+    ).request(
+      "/api/v1/memos/memo_1/resources",
+      { method: "POST", body: form },
+      createEnvironment(),
+    );
+
+    expect(response.status).toBe(201);
+    expect(uploaded.memoId).toBe("memo_1");
+    expect(uploaded.filename).toBe("cat.jpg");
+    expect(await response.json()).toMatchObject({ resource: { id: "res_1" } });
+  });
+
   test("replaces resource content with an explicit optimistic-concurrency baseline", async () => {
     let replacement;
     const form = new FormData();
@@ -145,6 +177,25 @@ describe("resource route contracts", () => {
     });
     expect(new TextDecoder().decode(replacement.bytes)).toBe("scene");
     expect(await response.json()).toMatchObject({ resource: { id: "res_1", sha256: "next-checksum" } });
+  });
+
+  test("only authorized writers can discover safe writeback support", async () => {
+    expect((await createApp().request("/api/v1/resources/writeback-capabilities", {}, createEnvironment())).status).toBe(403);
+    const response = await createApp({ ...agentAuth, scopes: ["write:resources"] })
+      .request("/api/v1/resources/writeback-capabilities", {}, createEnvironment());
+    expect(response.status).toBe(200); expect(await response.json()).toEqual({ preserveFilename: true });
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+  });
+
+  test("the dedicated writeback route always preserves filenames even if the optional field is disabled", async () => {
+    let replacement;
+    const form = new FormData(); form.append("file", new File(["edit"], "local-copy.xlsx"));
+    form.append("expectedContentHash", "checksum"); form.append("preserveFilename", "false");
+    const response = await createApp({ ...agentAuth, scopes: ["write:resources"] }, async () => resourceRow, {
+      replaceResourceContent: async (_context, input) => { replacement = input; return resourceRow; },
+    }).request("/api/v1/resources/res_1/blob/writeback", { method: "PUT", body: form }, createEnvironment());
+    expect(response.status).toBe(200); expect(replacement.preserveFilename).toBe(true);
+    expect(response.headers.get("X-EdgeEver-Writeback")).toBe("preserve-filename");
   });
 
   test("initializes a bounded multipart upload after memo authorization", async () => {
@@ -407,5 +458,247 @@ describe("resource route contracts", () => {
     expect(response.status).toBe(200);
     expect(deletes).toBe(1);
     expect(batches).toBe(0);
+  });
+});
+
+
+test("SVG image and legacy attachment responses are sandboxed without changing original bytes", async () => {
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>';
+  for (const kind of ["image", "attachment"]) {
+    const environment = createEnvironment();
+    environment.storage.resources = {
+      get: async () => ({ body: new Blob([svg]).stream(), writeHttpMetadata: () => {} }),
+    };
+    const response = await createApp(agentAuth, async () => ({
+      ...resourceRow, kind, mime_type: "image/svg+xml", filename: "diagram.svg",
+      byte_size: new TextEncoder().encode(svg).length, storage_config_id: null,
+    })).request("/api/v1/resources/res_1/blob", {}, environment);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("image/svg+xml");
+    expect(response.headers.get("content-security-policy")).toBe("default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; sandbox");
+    expect(response.headers.get("content-disposition")).toStartWith(kind === "image" ? "inline;" : "attachment;");
+    expect(await response.text()).toBe(svg);
+  }
+});
+
+test("resource size metadata checks workspace authorization without touching object storage", async () => {
+  let reads = 0;
+  const environment = createEnvironment();
+  environment.storage.resources = { get: () => { throw new Error("Object storage must not be read"); } };
+  const app = createApp(agentAuth, async (_db, workspaceId, id) => {
+    reads += 1;
+    expect(workspaceId).toBe("ws_1");
+    return id === "res_1" ? resourceRow : null;
+  });
+  const response = await app.request("/api/v1/resources/res_1/metadata", {}, environment);
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ byteSize: 256, updatedAt: resourceRow.updated_at });
+  expect(response.headers.get("Cache-Control")).toBe("no-store");
+  expect(reads).toBe(1);
+  const denied = await createApp({ ...agentAuth, scopes: [] }, () => { throw new Error("Unauthorized DB lookup"); })
+    .request("/api/v1/resources/res_1/metadata", {}, environment);
+  expect(denied.status).toBe(403);
+  expect((await app.request("/api/v1/resources/not-owned/metadata", {}, environment)).status).toBe(404);
+});
+
+test("metadata cannot reveal a resource size from a different workspace", async () => {
+  const environment = createEnvironment();
+  const app = createApp({ ...agentAuth, workspaceId: "ws_other" }, async (_db, workspaceId) => workspaceId === "ws_1" ? resourceRow : null);
+  expect((await app.request("/api/v1/resources/res_1/metadata", {}, environment)).status).toBe(404);
+});
+
+// --- Notebook-access boundary for the metadata endpoint --------------------
+// The metadata route must enforce the same owning-notebook read guard as the
+// blob route. The db mock answers the whitelist-expansion CTE and the
+// owning-memo notebook lookup so a restricted token's grant can be resolved.
+const notebookEnvironment = ({ memoNotebookId, grantedIds, pendingRow = null }) => ({
+  storage: {
+    db: {
+      prepare: (sql) => ({
+        first: async () => null,
+        bind: () => ({
+          all: async () => ({
+            results: sql.includes("WITH RECURSIVE accessible") ? grantedIds.map((id) => ({ id })) : [],
+            success: true,
+            meta: {},
+          }),
+          first: async () => {
+            if (sql.includes("SELECT notebook_id FROM memos")) return { notebook_id: memoNotebookId };
+            if (sql.includes("FROM pending_resources")) return pendingRow;
+            return null;
+          },
+          run: async () => ({ success: true, meta: {} }),
+        }),
+      }),
+      batch: async () => [],
+    },
+    resources: {},
+  },
+});
+
+const restrictedAuth = (notebookAccess, level = "read") => ({ ...agentAuth, notebookAccess, notebookAccessLevel: level });
+const notebookGrant = (notebookId) => ({ notebookId, read: true, write: false });
+const pendingResourceRow = {
+  id: "res_pending", kind: "attachment", mime_type: "application/pdf",
+  filename: "pending.pdf", byte_size: 128, object_key: "pending-key", storage_config_id: "builtin",
+};
+
+describe("resource metadata notebook access", () => {
+  test("a restricted token cannot read metadata of a resource outside its whitelist", async () => {
+    const environment = notebookEnvironment({ memoNotebookId: "nb_blocked", grantedIds: ["nb_allowed"] });
+    const app = createApp(restrictedAuth([notebookGrant("nb_allowed")]), async () => resourceRow);
+    const response = await app.request("/api/v1/resources/res_1/metadata", {}, environment);
+    expect(response.status).toBe(403);
+    expect((await response.json()).error.code).toBe("notebook_access_denied");
+  });
+
+  test("a restricted token reads metadata of a resource inside its whitelist", async () => {
+    const environment = notebookEnvironment({ memoNotebookId: "nb_allowed", grantedIds: ["nb_allowed"] });
+    const app = createApp(restrictedAuth([notebookGrant("nb_allowed")]), async () => resourceRow);
+    const response = await app.request("/api/v1/resources/res_1/metadata", {}, environment);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ byteSize: 256, updatedAt: resourceRow.updated_at });
+  });
+
+  test("a zero-grant token cannot read metadata of any bound resource", async () => {
+    const environment = notebookEnvironment({ memoNotebookId: "nb_allowed", grantedIds: [] });
+    const app = createApp(restrictedAuth([]), async () => resourceRow);
+    expect((await app.request("/api/v1/resources/res_1/metadata", {}, environment)).status).toBe(403);
+  });
+
+  test("pending (unbound) resources stay workspace-readable, matching the blob route", async () => {
+    const environment = notebookEnvironment({ memoNotebookId: "nb_blocked", grantedIds: [], pendingRow: pendingResourceRow });
+    const app = createApp(restrictedAuth([]), async () => null); // not a bound resource
+    const response = await app.request("/api/v1/resources/res_pending/metadata", {}, environment);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ byteSize: 128, updatedAt: null });
+  });
+});
+
+describe("self-hosted HTTP range and validator headers", () => {
+  test("serves 200, 206, and HEAD over Bun.serve with Content-Length, ETag, Last-Modified, and no chunked encoding", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "edgeever-948-test-"));
+    const database = new Database(":memory:");
+    let server;
+    try {
+      database.exec("PRAGMA foreign_keys = ON");
+      const migrations = new URL("../../../migrations/", import.meta.url);
+      for (const name of (await readdir(migrations)).filter((item) => item.endsWith(".sql")).sort()) {
+        database.exec(await readFile(new URL(name, migrations), "utf8"));
+      }
+      database.run("INSERT OR IGNORE INTO workspaces (id, name, is_personal) VALUES ('ws_default', 'Personal', 1)");
+      const storage = createSelfHostedStorageAdapter(database, directory);
+      const payload = new Uint8Array(16384);
+      for (let i = 0; i < payload.length; i += 1) payload[i] = i & 0xff;
+      await storage.resources.put("video/sample.mp4", payload);
+      database.run("INSERT INTO notebooks (id, workspace_id, name, created_at, updated_at) VALUES ('nb_1', 'ws_default', 'NB', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')");
+      database.run("INSERT INTO memos (id, workspace_id, notebook_id, title, created_at, updated_at) VALUES ('memo_1', 'ws_default', 'nb_1', 'Video', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')");
+      database.run("INSERT INTO resources (id, memo_id, kind, mime_type, filename, byte_size, object_key, created_at) VALUES ('res_video', 'memo_1', 'attachment', 'video/mp4', 'sample.mp4', 16384, 'video/sample.mp4', '2026-01-01T00:00:00Z')");
+
+      const environment = {
+        storage,
+        EDGE_EVER_ALLOW_UNAUTHENTICATED: "true",
+        EDGE_EVER_RUNTIME: "self-hosted-bun",
+      };
+      const executionContext = { waitUntil() {}, passThroughOnException() {} };
+      server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch: (request) => fetchEdgeEverApp(request, environment, executionContext),
+      });
+      const blobUrl = `${server.url}api/v1/resources/res_video/blob`;
+
+      const headResponse = await fetch(blobUrl, { method: "HEAD" });
+      expect(headResponse.status).toBe(200);
+      expect(headResponse.headers.get("content-length")).toBe("16384");
+      expect(headResponse.headers.get("etag")).toMatch(/^"16384-\d+"$/);
+      expect(headResponse.headers.get("last-modified")).toBeTruthy();
+
+      const fullResponse = await fetch(blobUrl);
+      expect(fullResponse.status).toBe(200);
+      expect(fullResponse.headers.get("content-length")).toBe("16384");
+      expect(fullResponse.headers.get("transfer-encoding")).toBeNull();
+      expect(fullResponse.headers.get("etag")).toBe(headResponse.headers.get("etag"));
+      expect(new Uint8Array(await fullResponse.arrayBuffer())).toEqual(payload);
+
+      const cases = [
+        { header: "bytes=0-1023", start: 0, end: 1023 },
+        { header: "bytes=15000-", start: 15000, end: 16383 },
+        { header: "bytes=-128", start: 16256, end: 16383 },
+      ];
+      for (const item of cases) {
+        const expectedLength = item.end - item.start + 1;
+        const rangeResponse = await fetch(blobUrl, { headers: { Range: item.header } });
+        expect(rangeResponse.status).toBe(206);
+        expect(rangeResponse.headers.get("content-length")).toBe(String(expectedLength));
+        expect(rangeResponse.headers.get("content-range")).toBe(`bytes ${item.start}-${item.end}/16384`);
+        expect(rangeResponse.headers.get("transfer-encoding")).toBeNull();
+        expect(rangeResponse.headers.get("etag")).toBe(headResponse.headers.get("etag"));
+        expect(rangeResponse.headers.get("last-modified")).toBe(headResponse.headers.get("last-modified"));
+        const body = new Uint8Array(await rangeResponse.arrayBuffer());
+        expect(body).toEqual(payload.subarray(item.start, item.end + 1));
+      }
+    } finally {
+      server?.stop(true);
+      database.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  test("propagates R2-style httpEtag and uploaded validators when writeHttpMetadata omits them", async () => {
+    const uploaded = new Date("2026-12-02T08:00:00.000Z");
+    const environment = createEnvironment();
+    environment.storage.resources = {
+      get: async () => ({
+        body: new Blob([new TextEncoder().encode("2345")]).stream(),
+        blob: async () => new Blob([new TextEncoder().encode("2345")]),
+        size: 256,
+        range: { offset: 2, length: 4 },
+        httpEtag: "\"r2-etag\"",
+        uploaded,
+        writeHttpMetadata: () => {},
+      }),
+    };
+    const response = await createApp(agentAuth, async () => ({ ...resourceRow, storage_config_id: null })).request(
+      "/api/v1/resources/res_1/blob",
+      { headers: { Range: "bytes=2-5" } },
+      environment,
+    );
+
+    expect(response.status).toBe(206);
+    expect(response.headers.get("content-length")).toBe("4");
+    expect(response.headers.get("etag")).toBe("\"r2-etag\"");
+    expect(response.headers.get("last-modified")).toBe(uploaded.toUTCString());
+    expect(await response.text()).toBe("2345");
+  });
+
+  test("ignores native R2ObjectBody.blob() method and streams actual resource bytes on 200", async () => {
+    const payload = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50]);
+    const environment = createEnvironment();
+    environment.storage.resources = {
+      get: async () => ({
+        body: new Blob([payload]).stream(),
+        // Cloudflare R2ObjectBody inherits a Body-style blob() method.
+        blob() {
+          return Promise.resolve(new Blob([payload]));
+        },
+        size: payload.byteLength,
+        httpEtag: "\"r2-webp-etag\"",
+        writeHttpMetadata: (headers) => headers.set("Content-Type", "image/webp"),
+      }),
+    };
+    const response = await createApp(agentAuth, async () => ({
+      ...resourceRow,
+      kind: "image",
+      mime_type: "image/webp",
+      filename: "shared.webp",
+      byte_size: payload.byteLength,
+      storage_config_id: null,
+    })).request("/api/v1/resources/res_1/blob", {}, environment);
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("image/webp");
+    expect(response.headers.get("content-length")).toBe(String(payload.byteLength));
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(payload);
   });
 });

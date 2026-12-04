@@ -1,10 +1,10 @@
-import { forwardRef, useEffect, useImperativeHandle, useState } from "react";
+import { forwardRef } from "react";
 import { Extension, type Editor, type Range } from "@tiptap/core";
 import { ReactRenderer } from "@tiptap/react";
 import { PluginKey } from "@tiptap/pm/state";
-import Suggestion, { type SuggestionKeyDownProps, type SuggestionProps } from "@tiptap/suggestion";
+import Suggestion, { type SuggestionProps } from "@tiptap/suggestion";
 import { Link2 } from "lucide-react";
-import { createMemoLinkHref, type MemoSummary } from "@edgeever/shared";
+import { createMemoLinkHref, getMemoDisplayTitleWithCreatedAt, type MemoSummary } from "@edgeever/shared";
 import {
   Command,
   CommandEmpty,
@@ -13,21 +13,21 @@ import {
   CommandList,
   COMMAND_ITEM_STRONG_SELECTED_CLASS_NAME,
 } from "@/components/ui/command";
+import { useCommandSuggestionMenu, type CommandSuggestionMenuHandle } from "./command-menu-scroll";
 
 export type NoteLinkSuggestionLabels = {
   menu: string;
   empty: string;
   close: string;
   untitled: string;
+  locale: string;
 };
 
 type NoteLinkSuggestionProps = SuggestionProps<MemoSummary, MemoSummary> & {
   labels: NoteLinkSuggestionLabels;
 };
 
-export type NoteLinkSuggestionHandle = {
-  onKeyDown: (props: SuggestionKeyDownProps) => boolean;
-};
+export type NoteLinkSuggestionHandle = CommandSuggestionMenuHandle;
 
 const noteLinkSuggestionPluginKey = new PluginKey("edgeever-note-link-suggestion");
 
@@ -36,29 +36,11 @@ export const filterNoteLinkSuggestions = (items: MemoSummary[], currentMemoId: s
 
 export const NoteLinkSuggestion = forwardRef<NoteLinkSuggestionHandle, NoteLinkSuggestionProps>(
   ({ command, items, labels }, ref) => {
-    const [selectedIndex, setSelectedIndex] = useState(0);
-    const selectedItem = items[Math.min(selectedIndex, Math.max(0, items.length - 1))];
-
-    useEffect(() => setSelectedIndex(0), [items]);
-
-    useImperativeHandle(ref, () => ({
-      onKeyDown: ({ event }) => {
-        if (!items.length) return false;
-        if (event.key === "ArrowUp") {
-          setSelectedIndex((current) => (current + items.length - 1) % items.length);
-          return true;
-        }
-        if (event.key === "ArrowDown") {
-          setSelectedIndex((current) => (current + 1) % items.length);
-          return true;
-        }
-        if (event.key === "Enter") {
-          command(items[Math.min(selectedIndex, items.length - 1)]);
-          return true;
-        }
-        return false;
-      },
-    }), [command, items, selectedIndex]);
+    const { listRef, selectedItem, handleValueChange } = useCommandSuggestionMenu({
+      items,
+      command,
+      ref,
+    });
 
     return (
       <Command
@@ -66,12 +48,9 @@ export const NoteLinkSuggestion = forwardRef<NoteLinkSuggestionHandle, NoteLinkS
         className="w-[min(28rem,calc(100vw-1.5rem))] rounded-xl border border-slate-200 shadow-2xl ring-1 ring-slate-950/5"
         shouldFilter={false}
         value={selectedItem?.id}
-        onValueChange={(value) => {
-          const index = items.findIndex((item) => item.id === value);
-          if (index >= 0) setSelectedIndex(index);
-        }}
+        onValueChange={handleValueChange}
       >
-        <CommandList className="max-h-[min(22rem,55dvh)] p-1.5">
+        <CommandList ref={listRef} className="max-h-[min(22rem,55dvh)] p-1.5">
           <CommandEmpty>{labels.empty}</CommandEmpty>
           <CommandGroup>
             {items.map((item) => (
@@ -82,8 +61,8 @@ export const NoteLinkSuggestion = forwardRef<NoteLinkSuggestionHandle, NoteLinkS
                 onMouseDown={(event) => event.preventDefault()}
                 onSelect={() => command(item)}
               >
-                <Link2 className="h-4 w-4 shrink-0 text-emerald-600" />
-                <span className="min-w-0 flex-1 truncate">{item.title || labels.untitled}</span>
+                <Link2 className="h-4 w-4 shrink-0 text-slate-600" />
+                <span className="min-w-0 flex-1 truncate">{getMemoDisplayTitleWithCreatedAt(item.title, item.createdAt, labels.untitled, labels.locale)}</span>
                 <span className="max-w-40 truncate text-xs text-slate-400">{item.excerpt}</span>
               </CommandItem>
             ))}
@@ -147,7 +126,13 @@ export const createNoteLinkSuggestionExtension = ({
       decorationClass: "edgeever-note-link-query",
       allow: ({ state, range }) => {
         const position = state.doc.resolve(range.from);
-        return this.editor.isEditable && position.parent.type.name === "paragraph";
+        // Check the paragraph boundary, since formatting can split a word into text nodes.
+        const prefix = position.parent.textBetween(
+          Math.max(0, position.parentOffset - 1), position.parentOffset, "\n",
+          (node) => node.type.name === "hardBreak" ? "\n" : "\ufffc",
+        );
+        return this.editor.isEditable && position.parent.type.name === "paragraph"
+          && (position.parentOffset === 0 || /\s/u.test(prefix));
       },
       items: async ({ query }) => {
         const currentMemoId = getCurrentMemoId();

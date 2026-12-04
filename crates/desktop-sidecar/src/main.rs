@@ -1,6 +1,7 @@
 mod catalog;
 mod database;
 mod memo;
+mod note_summary;
 mod rpc;
 mod sync;
 
@@ -37,9 +38,17 @@ fn enqueue_change(
                 // Keep the original remote base while replacing the document
                 // with the newest local snapshot. This avoids conflicts caused
                 // solely by multiple offline autosaves.
-                for key in ["expectedRevision", "expectedContentHash", "editSessionId"] {
+                for key in [
+                    "expectedRevision",
+                    "expectedContentHash",
+                    "editSessionId",
+                    "tableBase",
+                    "tableAttempt",
+                ] {
                     if let Some(value) = previous_object.get(key) {
                         merged_object.insert(key.to_owned(), value.clone());
+                    } else if key == "tableBase" {
+                        merged_object.remove(key);
                     }
                 }
             }
@@ -192,7 +201,68 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
     use crate::memo::{resolve_custom_merge_title, resolve_sidecar_merge_markdown};
-    use crate::sync::{apply_sync_changes, prepare_sync_bootstrap};
+    use crate::sync::{apply_sync_changes, prepare_sync_bootstrap, sync_outbox_ack};
+
+    #[test]
+    fn acknowledged_deletes_clear_only_older_conflicted_memo_edits() {
+        for (kind, entity_id, payload) in [
+            ("memo.delete", "memo-a", json!({ "memoId": "memo-a" })),
+            (
+                "memo.deleteBatch",
+                "batch",
+                json!({ "memoIds": ["memo-a"] }),
+            ),
+            ("memo.emptyTrash", "trash", json!({ "memoIds": ["memo-a"] })),
+        ] {
+            let database = Connection::open_in_memory().unwrap();
+            database
+                .execute_batch(
+                    "CREATE TABLE _edgeever_sidecar_outbox (
+                    id INTEGER PRIMARY KEY, kind TEXT NOT NULL, entity_id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL, status TEXT NOT NULL, version INTEGER NOT NULL
+                );
+                INSERT INTO _edgeever_sidecar_outbox VALUES
+                    (1, 'memo.update', 'memo-a', '{}', 'conflict', 1),
+                    (2, 'memo.update', 'memo-b', '{}', 'conflict', 1);",
+                )
+                .unwrap();
+            database
+                .execute(
+                    "INSERT INTO _edgeever_sidecar_outbox VALUES (3, ?1, ?2, ?3, 'pending', 1)",
+                    rusqlite::params![kind, entity_id, payload.to_string()],
+                )
+                .unwrap();
+            database.execute(
+                "INSERT INTO _edgeever_sidecar_outbox VALUES (4, 'memo.update', 'memo-a', '{}', 'conflict', 1)",
+                [],
+            ).unwrap();
+
+            let stale = sync_outbox_ack(&database, &json!({ "id": 3, "version": 0 })).unwrap();
+            assert_eq!(stale["superseded"], true);
+            let count: i64 = database
+                .query_row(
+                    "SELECT COUNT(*) FROM _edgeever_sidecar_outbox WHERE status = 'conflict'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 3, "stale acknowledgement must preserve drafts");
+
+            sync_outbox_ack(&database, &json!({ "id": 3, "version": 1 })).unwrap();
+            let remaining: Vec<i64> = database
+                .prepare("SELECT id FROM _edgeever_sidecar_outbox ORDER BY id")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(
+                remaining,
+                vec![2, 4],
+                "{kind} must clear only the deleted memo's older conflict"
+            );
+        }
+    }
 
     #[test]
     fn string_param_rejects_missing_or_non_string_values() {
@@ -381,6 +451,7 @@ mod tests {
                    content_text TEXT NOT NULL,
                    content_hash TEXT NOT NULL,
                    revision INTEGER NOT NULL,
+                   shared_table_revision INTEGER,
                    updated_at TEXT NOT NULL DEFAULT 'now'
                  );
                  INSERT INTO notebooks (id, slug) VALUES ('notebook-1', 'notes'), ('nb_inbox', 'inbox');",
@@ -485,6 +556,7 @@ mod tests {
                    slug TEXT,
                    icon TEXT,
                    color TEXT,
+                   color_target TEXT NOT NULL DEFAULT 'icon', is_bold INTEGER NOT NULL DEFAULT 0, icon_inverted INTEGER NOT NULL DEFAULT 0, row_inverted INTEGER NOT NULL DEFAULT 0, text_color TEXT,
                    sort_order INTEGER NOT NULL DEFAULT 0,
                    is_deleted INTEGER NOT NULL DEFAULT 0,
                    created_at TEXT NOT NULL DEFAULT 'now',
@@ -514,6 +586,7 @@ mod tests {
                    content_text TEXT NOT NULL,
                    content_hash TEXT NOT NULL,
                    revision INTEGER NOT NULL,
+                   shared_table_revision INTEGER,
                    updated_at TEXT NOT NULL DEFAULT 'now'
                  );",
             )
@@ -659,6 +732,7 @@ mod tests {
                    slug TEXT,
                    icon TEXT,
                    color TEXT,
+                   color_target TEXT NOT NULL DEFAULT 'icon', is_bold INTEGER NOT NULL DEFAULT 0, icon_inverted INTEGER NOT NULL DEFAULT 0, row_inverted INTEGER NOT NULL DEFAULT 0, text_color TEXT,
                    sort_order INTEGER NOT NULL DEFAULT 0,
                    is_deleted INTEGER NOT NULL DEFAULT 0,
                    created_at TEXT NOT NULL DEFAULT 'now',
@@ -688,6 +762,7 @@ mod tests {
                    content_text TEXT NOT NULL,
                    content_hash TEXT NOT NULL,
                    revision INTEGER NOT NULL,
+                   shared_table_revision INTEGER,
                    updated_at TEXT NOT NULL DEFAULT 'now'
                  );",
             )
@@ -780,6 +855,7 @@ mod tests {
                    slug TEXT,
                    icon TEXT,
                    color TEXT,
+                   color_target TEXT NOT NULL DEFAULT 'icon', is_bold INTEGER NOT NULL DEFAULT 0, icon_inverted INTEGER NOT NULL DEFAULT 0, row_inverted INTEGER NOT NULL DEFAULT 0, text_color TEXT,
                    sort_order INTEGER NOT NULL DEFAULT 0,
                    is_deleted INTEGER NOT NULL DEFAULT 0,
                    created_at TEXT NOT NULL DEFAULT 'now',
@@ -903,5 +979,103 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn offline_notebook_trash_saves_subtree_to_trash_and_persists_outbox_across_reopen() {
+        let unique = format!(
+            "edgeever-sidecar-trash-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let migrations = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("migrations");
+
+        {
+            let database = database::open_database(&root, &migrations).unwrap();
+            database
+                .execute_batch(
+                    "INSERT INTO notebooks (id, parent_id, name, sort_order, created_at, updated_at)
+                     VALUES
+                       ('nb_parent', NULL, 'Parent', 1, '2026-11-30T00:00:00Z', '2026-11-30T00:00:00Z'),
+                       ('nb_child', 'nb_parent', 'Child', 1, '2026-11-30T00:00:00Z', '2026-11-30T00:00:00Z');
+                     INSERT INTO memos (id, notebook_id, title, excerpt, tags_json, is_pinned, is_archived, is_deleted, source_memo_ids, merge_source_count, created_at, updated_at)
+                     VALUES ('memo_1', 'nb_child', 'Draft note', '', '[]', 0, 0, 0, '[]', 0, '2026-11-30T00:00:00Z', '2026-11-30T00:00:00Z');
+                     INSERT INTO memo_contents (memo_id, content_json, content_markdown, content_text, content_hash, revision, updated_at)
+                     VALUES ('memo_1', '{\"type\":\"doc\",\"content\":[]}', 'initial', 'initial', 'hash-1', 1, '2026-11-30T00:00:00Z');",
+                )
+                .unwrap();
+
+            memo::update_memo(
+                &database,
+                &json!({
+                    "memoId": "memo_1",
+                    "expectedRevision": 1,
+                    "expectedContentHash": "hash-1",
+                    "title": "Draft note",
+                    "contentMarkdown": "offline unsaved draft",
+                    "tags": []
+                }),
+            )
+            .unwrap();
+
+            catalog::delete_notebook(&database, &json!({ "notebookId": "nb_parent" }), true)
+                .unwrap();
+
+            let active_notebooks = catalog::list_notebooks(&database).unwrap();
+            let active_ids: Vec<&str> = active_notebooks["notebooks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|item| item["id"].as_str())
+                .collect();
+            assert!(!active_ids.contains(&"nb_parent"));
+            assert!(!active_ids.contains(&"nb_child"));
+
+            let trashed_memos = memo::list_memos(&database, &json!({ "trash": true })).unwrap();
+            let trashed_memo = trashed_memos["memos"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["id"] == "memo_1")
+                .expect("trashed memo should appear in trash");
+            assert_eq!(trashed_memo["title"], "Draft note");
+        }
+
+        // Reopen the SQLite file to verify outbox durability across client restarts.
+        let reopened = database::open_database(&root, &migrations).unwrap();
+        let outbox = sync::sync_outbox_list(&reopened, &json!({ "limit": 20 })).unwrap();
+        let items = outbox["items"].as_array().unwrap();
+        let kinds: Vec<(&str, &str)> = items
+            .iter()
+            .map(|item| {
+                (
+                    item["kind"].as_str().unwrap(),
+                    item["entityId"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![("memo.update", "memo_1"), ("notebook.trash", "nb_parent")]
+        );
+        let trash_ids: Vec<&str> = items[1]["payload"]["notebookIds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(trash_ids, vec!["nb_child", "nb_parent"]);
+
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

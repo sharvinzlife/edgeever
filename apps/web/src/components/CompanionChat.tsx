@@ -4,11 +4,13 @@ import { FileText, Folder, Loader2, MessageCircle, Tag, X } from "lucide-react";
 import type {
   CompanionAction, CompanionAnswer, CompanionDiscoverySettings, CompanionEvent, CompanionMention, CompanionTurn, CompanionTurnInput,
 } from "@edgeever/shared";
-import { parseCompanionMentionQuery } from "@edgeever/shared";
+import { companionFailureDiagnostics, parseCompanionMentionQuery, getMemoDisplayTitle } from "@edgeever/shared";
 import { Button } from "@/components/ui/button";
 import { api, ApiRequestError } from "@/lib/api";
+import { createClientUuid } from "@/lib/client-id";
 import { companionLocale } from "@/lib/companion-locale";
 import { CompanionActionCard } from "./CompanionActionCard";
+import { CompanionCreatedNoteLinks } from "./CompanionCreatedNoteLinks";
 import { CompanionNoteText } from "./CompanionNoteText";
 import { CompanionQuestionForm } from "./CompanionQuestionForm";
 import { CompanionRunTimeline } from "./CompanionRunTimeline";
@@ -44,7 +46,7 @@ export function CompanionChat({
   const { t, i18n } = useTranslation();
   const [turns, setTurns] = useState<CompanionTurn[]>([]);
   const [actions, setActions] = useState<CompanionAction[]>([]);
-  const [threadId, setThreadId] = useState<string>(() => crypto.randomUUID());
+  const [threadId, setThreadId] = useState<string>(() => createClientUuid());
   const [message, setMessage] = useState("");
   const [mentions, setMentions] = useState<CompanionMention[]>([]);
   const [cursor, setCursor] = useState(0);
@@ -63,11 +65,13 @@ export function CompanionChat({
 
   const explainError = (cause: unknown) => {
     const code = cause instanceof ApiRequestError ? cause.code : "";
+    if (code === "ai_client_required" || code === "ai_direct_unavailable") return t("companion.clientUpdateRequired");
     if (code === "ai_not_configured") return t("companion.configureModel");
     if (code === "ai_credentials_rejected") return t("companion.credentialsRejected");
     if (code === "ai_provider_payment_required") return t("companion.providerPaymentRequired");
     if (code === "ai_provider_rate_limited") return t("companion.providerRateLimited");
     if (code === "ai_provider_request_rejected") return t("companion.providerRequestRejected");
+    if (code === "companion_response_too_long") return t("companion.responseTooLong");
     if (code === "companion_memory_conflict") return t("companion.conflict");
     if (code === "companion_history_full") return t("companion.historyFull");
     if (code === "companion_action_conflict") return t("companion.actions.conflict");
@@ -75,6 +79,7 @@ export function CompanionChat({
     if (code === "companion_action_uncertain") return t("companion.actions.status.uncertain");
     if (code === "companion_busy") return t("companion.recovered");
     if (cause instanceof ApiRequestError && cause.status === 403) return t("companion.unavailable");
+    if (companionFailureDiagnostics(cause)?.reason === "network") return t("companion.failureDetails.network");
     return t("companion.failed");
   };
   const reload = async () => {
@@ -110,14 +115,14 @@ export function CompanionChat({
     let cancelled = false;
     const timer = window.setTimeout(() => {
       void Promise.all([
-        api.listMemos({ q: query, trash: false, sort: "updated-desc", limit: 8 }),
+        api.listMemos({ q: query, trash: false, sort: "updated-desc", limit: 8, includeTotal: false }),
         api.listNotebooks(),
         api.listTags(),
       ]).then(([memos, notebooks, tags]) => {
         if (cancelled || !alive.current) return;
         const lower = query.toLowerCase();
         setMentionHits([
-          ...memos.memos.slice(0, 5).map(memo => ({ type: "memo" as const, id: memo.id, title: memo.title || t("common.untitledMemo") })),
+          ...memos.memos.slice(0, 5).map(memo => ({ type: "memo" as const, id: memo.id, title: getMemoDisplayTitle(memo.title, t("common.untitledMemo")) })),
           ...notebooks.notebooks.filter(notebook => !query || notebook.name.toLowerCase().includes(lower)).slice(0, 4)
             .map(notebook => ({ type: "notebook" as const, id: notebook.id, title: notebook.name })),
           ...tags.tags.filter(tag => !query || tag.name.toLowerCase().includes(lower)).slice(0, 4)
@@ -164,7 +169,7 @@ export function CompanionChat({
     pinToBottom.current = true;
     const pinned = mentions;
     void perform(async () => {
-      const id = crypto.randomUUID();
+      const id = createClientUuid();
       const controller = new AbortController();
       active.current = { id, controller };
       setMessage("");
@@ -279,7 +284,7 @@ export function CompanionChat({
 
   if (!available) {
     return <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 overflow-y-auto p-4 text-center">
-      <MessageCircle aria-hidden="true" className="h-9 w-9 text-emerald-600" />
+      <MessageCircle aria-hidden="true" className="h-9 w-9 text-slate-500" />
       <p className="max-w-md text-sm leading-relaxed text-slate-600">{t("companion.unavailableHelp")}</p>
     </div>;
   }
@@ -307,7 +312,7 @@ export function CompanionChat({
           <ul className="flex flex-wrap gap-1">
             {turn.mentions.map(mention => {
               const Icon = mentionIcon(mention.type);
-              return <li key={`${mention.type}:${mention.id}`} className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-0.5 text-[11px] text-slate-600">
+              return <li key={`${mention.type}:${mention.id}`} className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-600">
                 <Icon className="h-3 w-3" />{mentionLabel(mention)}
               </li>;
             })}
@@ -323,6 +328,7 @@ export function CompanionChat({
           onNotesChanged={onNotesChanged}
         />
         {turn.response ? <CompanionNoteText text={turn.response} sources={turn.sources} onOpenNote={onOpenNote} /> : null}
+        <CompanionCreatedNoteLinks response={turn.response} tools={turn.tools ?? []} onOpenNote={onOpenNote} />
         {turn.status === "interrupted" && turn.questions?.length && !running ? (
           <CompanionQuestionForm questions={turn.questions} busy={busy} onSubmit={answers => resume(turn, answers)} />
         ) : null}
@@ -331,7 +337,7 @@ export function CompanionChat({
         ) : null}
         {turn.status === "running" ? (
           <p role="status" className="flex items-center gap-2 text-xs text-slate-500">
-            <Loader2 className="h-4 w-4 animate-spin text-emerald-600" aria-hidden="true" />
+            <Loader2 className="h-4 w-4 animate-spin text-slate-500" aria-hidden="true" />
             <span className="sr-only">{t("companion.status.running")}</span>
           </p>
         ) : turn.status === "failed" || turn.status === "cancelled" ? (
@@ -348,7 +354,7 @@ export function CompanionChat({
           {mentions.map(mention => {
             const Icon = mentionIcon(mention.type);
             return <li key={`${mention.type}:${mention.id}`}>
-              <button type="button" className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] text-emerald-800"
+              <button type="button" className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-800"
                 aria-label={t("companion.mentions.remove", { title: mentionLabel(mention) })}
                 onClick={() => setMentions(previous => previous.filter(item => item !== mention))}>
                 <Icon className="h-3 w-3" />{mentionLabel(mention)}<X className="h-3 w-3" />
@@ -366,19 +372,19 @@ export function CompanionChat({
                 onClick={() => pickMention(mention)}>
                 <Icon className="h-3.5 w-3.5 text-slate-400" />
                 <span className="min-w-0 flex-1 truncate">{mentionLabel(mention)}</span>
-                <span className="text-[10px] text-slate-400">{t(`companion.mentions.${mention.type === "memo" ? "notes" : mention.type === "notebook" ? "notebooks" : "tags"}`)}</span>
+                <span className="text-xs text-slate-400">{t(`companion.mentions.${mention.type === "memo" ? "notes" : mention.type === "notebook" ? "notebooks" : "tags"}`)}</span>
               </button>
             </li>;
           })}
         </ul>
-      ) : mentionQuery ? <p className="mb-2 text-[11px] text-slate-400">{t("companion.mentions.empty")}</p> : null}
+      ) : mentionQuery ? <p className="mb-2 text-xs text-slate-400">{t("companion.mentions.empty")}</p> : null}
       <label className="sr-only" htmlFor="companion-message">{t("companion.message")}</label>
       <div className="flex items-end gap-2">
         <textarea
           id="companion-message"
           rows={2}
           aria-describedby="companion-ask-hint"
-          className="max-h-32 min-h-10 flex-1 resize-none rounded-md border border-slate-200 px-3 py-2 text-sm leading-5 outline-none focus:border-emerald-400 focus:ring-2 focus:ring-emerald-500/15"
+          className="max-h-32 min-h-10 flex-1 resize-none rounded-md border border-slate-200 px-3 py-2 text-sm leading-5 outline-none focus:border-slate-900 focus:ring-2 focus:ring-slate-900/10"
           maxLength={4000}
           value={message}
           disabled={busy}
@@ -409,11 +415,11 @@ export function CompanionChat({
         ) : (
           <Button type="submit" variant="solid" disabled={busy || loading || !message.trim()}>
             {busy ? t("common.processing") : t("companion.send")}
-            {!busy ? <kbd aria-hidden="true" className="ml-1 rounded bg-card/10 px-1 py-0.5 text-[10px] font-medium leading-none text-white/70">↵</kbd> : null}
+            {!busy ? <kbd aria-hidden="true" className="ml-1 rounded bg-card/10 px-1 py-0.5 text-xs font-medium leading-none text-white/70">↵</kbd> : null}
           </Button>
         )}
       </div>
-      <label className="mt-2 flex items-center gap-2 text-[11px] text-slate-500">
+      <label className="mt-2 flex items-center gap-2 text-xs text-slate-500">
         <input type="checkbox" className="rounded border-slate-300" checked={useMemory} disabled={busy || !settings}
           onChange={event => void toggleMemory(event.target.checked)} />
         {t("companion.useMemory")}

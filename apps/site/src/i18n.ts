@@ -1,6 +1,22 @@
+import { deSiteCopy, deSiteTagline } from "./i18n-de";
+import { esSiteCopy, esSiteTagline } from "./i18n-es";
+import { frSiteCopy, frSiteTagline } from "./i18n-fr";
 import { jaSiteCopy, jaSiteTagline } from "./i18n-ja";
+import { plSiteCopy, plSiteTagline } from "./i18n-pl";
+import { ruSiteCopy, ruSiteTagline } from "./i18n-ru";
+import { zhTwSiteCopy, zhTwSiteTagline } from "./i18n-zh-tw";
 
-export const siteLocales = ["zh-CN", "en-US", "ja"] as const;
+export const siteLocales = [
+  "zh-CN",
+  "zh-TW",
+  "en-US",
+  "es",
+  "de",
+  "fr",
+  "ja",
+  "pl",
+  "ru",
+] as const;
 export type SiteLocale = (typeof siteLocales)[number];
 
 export const defaultSiteLocale: SiteLocale = "zh-CN";
@@ -10,23 +26,41 @@ export const siteLocaleDataAttribute = "data-edgeever-site-locale";
 
 export const siteLocalePrefixes: Record<SiteLocale, string> = {
   "zh-CN": "",
+  "zh-TW": "/zh-tw",
   "en-US": "/en",
+  es: "/es",
+  de: "/de",
+  fr: "/fr",
   ja: "/ja",
+  pl: "/pl",
+  ru: "/ru",
 };
 
 export const siteLocaleLabels: Record<SiteLocale, string> = {
   "zh-CN": "简体中文",
+  "zh-TW": "繁體中文",
   "en-US": "English",
+  es: "Español",
+  de: "Deutsch",
+  fr: "Français",
   ja: "日本語",
+  pl: "Polski",
+  ru: "Русский",
 };
 
 export const siteTaglines = {
-  "zh-CN": "开源、原生支持 AI、自由部署（Cloudflare 免费额度 / Docker）的自托管「印象笔记」替代方案",
-  "en-US": "Open-source, AI-native, self-hosted Evernote alternative with Cloudflare & Docker deployment.",
+  "zh-CN": "AI 原生笔记应用与印象笔记 / Obsidian 替代方案，支持多端瞬时同步与原生 MCP。Cloudflare 免费托管或 Docker 自托管",
+  "zh-TW": zhTwSiteTagline,
+  "en-US": "AI-native note-taking app & Evernote/Obsidian alternative with instant sync & native MCP. Free on Cloudflare or self-hosted via Docker.",
+  es: esSiteTagline,
+  de: deSiteTagline,
+  fr: frSiteTagline,
   ja: jaSiteTagline,
+  pl: plSiteTagline,
+  ru: ruSiteTagline,
 } as const satisfies Record<SiteLocale, string>;
 
-const localePrefixPattern = /^\/(en|ja)(?=\/|$)/;
+const localePrefixPattern = /^\/(zh-tw|en|es|de|fr|ja|pl|ru)(?=\/|$)/;
 
 export const stripSiteLocalePrefix = (path: string) => {
   const normalizedPath = path.startsWith("/") ? path : `/${path}`;
@@ -40,6 +74,19 @@ export const matchSiteLocale = (locale: string | null | undefined): SiteLocale |
 
   const normalized = locale.trim().replaceAll("_", "-").toLowerCase();
 
+  if (
+    normalized === "zh-tw" ||
+    normalized === "zh-hant" ||
+    normalized.startsWith("zh-tw-") ||
+    normalized.startsWith("zh-hant-") ||
+    normalized === "zh-hk" ||
+    normalized.startsWith("zh-hk-") ||
+    normalized === "zh-mo" ||
+    normalized.startsWith("zh-mo-")
+  ) {
+    return "zh-TW";
+  }
+
   if (normalized === "zh" || normalized.startsWith("zh-")) {
     return "zh-CN";
   }
@@ -48,20 +95,64 @@ export const matchSiteLocale = (locale: string | null | undefined): SiteLocale |
     return "en-US";
   }
 
+  if (normalized === "es" || normalized.startsWith("es-")) {
+    return "es";
+  }
+
+  if (normalized === "de" || normalized.startsWith("de-")) {
+    return "de";
+  }
+
+  if (normalized === "fr" || normalized.startsWith("fr-")) {
+    return "fr";
+  }
+
   if (normalized === "ja" || normalized.startsWith("ja-")) {
     return "ja";
+  }
+
+  if (normalized === "pl" || normalized.startsWith("pl-")) {
+    return "pl";
+  }
+
+  if (normalized === "ru" || normalized.startsWith("ru-")) {
+    return "ru";
   }
 
   return null;
 };
 
 export const getSiteLocale = (pathname: string): SiteLocale => {
+  if (pathname === "/zh-tw" || pathname.startsWith("/zh-tw/")) {
+    return "zh-TW";
+  }
+
   if (pathname === "/en" || pathname.startsWith("/en/")) {
     return "en-US";
   }
 
+  if (pathname === "/es" || pathname.startsWith("/es/")) {
+    return "es";
+  }
+
+  if (pathname === "/de" || pathname.startsWith("/de/")) {
+    return "de";
+  }
+
+  if (pathname === "/fr" || pathname.startsWith("/fr/")) {
+    return "fr";
+  }
+
   if (pathname === "/ja" || pathname.startsWith("/ja/")) {
     return "ja";
+  }
+
+  if (pathname === "/pl" || pathname.startsWith("/pl/")) {
+    return "pl";
+  }
+
+  if (pathname === "/ru" || pathname.startsWith("/ru/")) {
+    return "ru";
   }
 
   return "zh-CN";
@@ -84,8 +175,8 @@ export const siteCopy = {
   "zh-CN": {
     layout: {
       defaultDescription:
-        "EdgeEver 是开源、原生支持 AI 的自托管笔记与知识库工作区。保留经典印象笔记三栏体验，覆盖 macOS、Windows、Linux、iOS、Android 与浏览器剪藏，支持在 Cloudflare 免费额度内运行或使用 Docker 一键自托管。",
-      defaultTitle: `EdgeEver - ${siteTaglines["zh-CN"]}`,
+        "EdgeEver 是 AI 原生开源笔记软件，可作为印象笔记或 Obsidian 的替代方案。支持原生 MCP、桌面端 ACP、多端瞬时同步和网页剪藏，可在 Cloudflare 免费额度内运行或用 Docker 自托管。",
+      defaultTitle: "EdgeEver｜AI 原生开源笔记软件",
       imageAlt: "EdgeEver 笔记应用截图",
       ogLocale: "zh_CN",
     },
@@ -98,10 +189,12 @@ export const siteCopy = {
       dockerDeploy: "Docker 部署",
       selfHostedAlternative: "印象笔记替代",
       migration: "从印象笔记迁移",
+      noteMigration: "第三方笔记迁移",
       evernoteMigration: "从印象笔记迁移",
       memosMigration: "从 Memos 迁移",
       notionMigration: "从 Notion 迁移",
       flomoMigration: "从 Flomo 迁移",
+      bestPractices: "真机演示",
       advancedPlay: "搭配AI Agent的玩法",
       blog: "博客",
       backToBlog: "返回博客",
@@ -117,26 +210,29 @@ export const siteCopy = {
       openSource: "开源",
     },
     hero: {
-      slogan: siteTaglines["zh-CN"],
-      popHighlight: "印象笔记开源经典平替 · 全平台客户端覆盖",
+      slogan: "开源的印象笔记 / Obsidian 替代方案，保留经典三栏，支持多端瞬时同步。可在 Cloudflare 免费额度内部署，或用 Docker 自托管。",
+      popHighlight: "AI 原生 · MCP / ACP",
       demo: "在线演示",
       agentInstall: "一键 AI 部署",
       getApps: "获取客户端：",
       clipper: "剪藏插件",
       windows: "Windows",
       linux: "Linux",
+      migrationTitle: "第三方笔记迁入",
+      migrationSubtitle: "原生支持 Evernote、Obsidian、Joplin 及 Notion、flomo 极简迁移",
       imageAlt: "EdgeEver product preview",
-      badgeText: "💡 全平台覆盖：macOS、Windows、Linux、iOS、Android、浏览器剪藏 · Cloudflare 免费额度 & Docker 一键安装",
+      badgeText: "💡 全平台覆盖：macOS、Windows、Linux、iOS、Android、剪藏插件 · 原生 MCP / ACP 协同 · Cloudflare 免费额度 & Docker 一键安装",
     },
     bento: {
       eyebrow: "WHY EDGEEVER",
       heading: "重新定义自托管知识工作区",
       subheading: "告别商业笔记的臃肿广告、设备限制与昂贵订阅。每一个设计细节，都旨在打造流畅、开放、隐私可控且原生支持 AI 的第二大脑。",
+      showcaseCta: "查看 20 个真机案例演示与最佳实践",
       card1: {
         badge: "经典重现",
         title: "经典三栏与专注模式，熟悉更轻快",
-        desc: "保留印象笔记式的笔记本树、笔记列表与主编辑区。支持富文本与 Markdown 源码双视图自由切换、无限层级嵌套与一键全屏专注模式。",
-        subBadge: "富文本 / Markdown 双视图",
+        desc: "保留经典高效的三栏工作区体验（目录树 · 笔记列表 · 编辑写作）。支持富文本与 Markdown 源码双视图自由切换、无限层级嵌套、全屏专注模式与明暗自定义 CSS 样式预设。",
+        subBadge: "双视图 / 专注模式 / 自定义 CSS",
         treeTitle: "笔记本目录",
         folder1: "01_工作收件箱",
         folder2: "02_灵感与草稿",
@@ -145,24 +241,26 @@ export const siteCopy = {
         listTitle: "笔记 (18)",
         note1Title: "EdgeEver 核心架构设计",
         note1Sub: "基于 Cloudflare Worker / Docker 与 SQLite...",
-        note2Title: "Remote MCP 配置指南",
-        note2Sub: "Antigravity Token 校验步骤...",
+        note2Title: "本机 ACP Agent 接入",
+        note2Sub: "Codex / Antigravity 本地协同...",
         editorTitle: "EdgeEver 核心架构设计",
-        editorBody: "EdgeEver 将印象笔记经典的 3 栏工作区、原生 AI Agent 联动与自由部署架构完美结合。",
+        editorBody: "EdgeEver 将经典的 3 栏工作区、原生 AI Agent 联动与自由部署架构完美结合。",
         editorSaveTag: "已自动保存至 SQLite",
       },
       card2: {
         badge: "AI 原生",
-        title: "原生 AI Agent 联动与内置模型",
-        desc: "内置 Remote MCP 协议供 AI 助手安全读写知识库；编辑器无缝接入 OpenAI、Anthropic、Gemini、DeepSeek 等模型，随心智能总结与润色。",
-        mockupStatus: "MCP & AI 已连接",
-        mockupCmd: "> mcp.search_notes(\"EdgeEver\")",
-        mockupResult: "已找到相关笔记，已自动生成多模型要点总结与标签关联。",
+        title: "伴侣侧边栏与本机 ACP 协同",
+        desc: "常驻伴侣侧边栏支持多会话与选区即时提炼；桌面端通过 ACP 协议直连本机 Agent（Codex、Antigravity、Claude Code 等）；内置 Remote MCP 支持外部助手远程读写。",
+        subBadge: "ACP + Remote MCP",
+        mockupStatus: "ACP 本机 Agent & 伴侣侧边栏就绪",
+        mockupCmd: "> 智能分析选中文本并扩写思维导图",
+        mockupResult: "已提炼核心论点，并在笔记中生成结构化思维导图分支。",
       },
       card3: {
         badge: "自由部署",
         title: "Cloudflare 免费额度，或一键 Docker 自托管",
         desc: "个人使用通常可运行在 Cloudflare 免费额度内（约 15 万笔记 + 5 万图片）；也可一键脚本部署至 VPS、NAS 或家庭服务器，存储按需扩展。",
+        subBadge: "Cloudflare Native / Docker",
         price: "¥0",
         unit: "/ 月",
         sub: "Cloudflare 免费额度内运行",
@@ -171,92 +269,94 @@ export const siteCopy = {
       },
       card4: {
         badge: "创作利器",
-        title: "公众号一键排版，原生 Mermaid 与 PDF",
-        desc: "专为创作者设计，Markdown 一键转换为带内联样式的公众号精美排版；原生渲染 Mermaid 架构图与 KaTeX 公式，支持 PDF 预览与通用附件。",
-        srcTag: "Markdown 源码",
-        actionBtn: "一键排版并复制",
-        previewTitle: "# 标题一：富文本与 CSS 内联排版",
-        previewBody: "带优雅内联排版，直接复制粘贴至微信公众号后台或 Substack。",
+        title: "可视化图表笔记与公众号一键排版",
+        desc: "笔记内原生绘制思维导图、流程图与架构图，支持 AI 一句话生成与自动布局；Markdown 一键转换为带内联样式的公众号精美排版，原生渲染 Mermaid 与数学公式。",
+        subBadge: "思维导图 / 流程图 / 微信排版",
+        srcTag: "可视化图表 / 公众号排版",
+        actionBtn: "AI 一键生成与排版",
+        previewTitle: "# 思维导图、流程图与公众号排版",
+        previewBody: "结构化图表全端同步与矢量导出，富文本一键复制至微信公众号后台或 Substack。",
       },
       card5: {
         badge: "全端主权",
-        title: "全平台客户端与无损 ZIP 归档",
-        desc: "覆盖 macOS、Windows、Linux、原生 iOS（SwiftUI）、Android 及剪藏插件；基于标准 SQLite 与无损 ZIP 导出，数据完全自主掌控。",
+        title: "全平台客户端覆盖与无损 ZIP 归档",
+        desc: "覆盖 macOS、Windows、Linux、原生 iOS（SwiftUI）、Android 及全功能剪藏插件；基于标准 SQLite 与无损 ZIP 导出，数据完全自主掌控。",
+        subBadge: "全平台客户端 + ZIP",
         archiveTitle: "edgeever-backup.zip",
         archiveSub: "包含 Markdown、Front Matter、附件与历史版本",
       },
     },
     marquee: {
-      title: "全平台客户端覆盖、自由部署与 AI 智脑生态",
-      subtitle: "从 macOS、原生 iOS、Android 客户端，到 Docker 一键自托管、微信公众号排版与 Remote MCP 协同",
+      title: "原生技术栈、自由部署与 AI 智脑生态",
+      subtitle: "从本地 SQLite 离线架构、ACP / Remote MCP 智能体协同，到 Cloudflare / Docker 自托管与创作者排版",
       items: [
         {
           tag: "macOS 桌面端",
           title: "Electron + Rust + SQLite",
-          desc: "本地 SQLite 镜像，支持离线秒开秒记、增量同步与全屏专注模式",
+          desc: "本地 SQLite 镜像，支持 ACP 本机 Agent、专注模式与离线秒开",
           icon: "bx:bxl-apple",
           color: "from-emerald-500/10 to-teal-500/5",
         },
         {
           tag: "iOS 原生 App",
           title: "SwiftUI 原生架构",
-          desc: "已上架 App Store，原生流畅体感与离线 SQLite 镜像同步",
+          desc: "已上架 App Store，支持微信文章剪藏、撤销重做与离线 SQLite 同步",
           icon: "bx:bx-mobile",
           color: "from-teal-500/10 to-emerald-500/5",
         },
         {
           tag: "Android App",
           title: "Google Play & 签名 APK",
-          desc: "已上架 Google Play，支持本地离线编辑与微信文章快捷剪藏",
+          desc: "已上架 Google Play，支持本地离线编辑、撤销重做与微信文章剪藏",
           icon: "bx:bxl-android",
           color: "from-green-500/10 to-emerald-500/5",
         },
         {
           tag: "剪藏插件",
           title: "Chrome、Edge 与 Firefox",
-          desc: "官方商店均已上架，智能剪藏网页全文、选中文本与书签",
+          desc: "商店全上架，支持网页全文、右键图片、X 推文与选中文本剪藏",
           icon: "bx:bx-extension",
           color: "from-emerald-600/10 to-green-500/5",
         },
         {
-          tag: "Docker 部署",
-          title: "VPS & NAS 一键安装",
-          desc: "单行 curl 脚本极速启动，支持本地存储与 S3 兼容对象存储",
-          icon: "bx:bxl-docker",
-          color: "from-teal-600/10 to-emerald-600/5",
+          tag: "可视化图表",
+          title: "思维导图、流程图与架构图",
+          desc: "笔记内原生绘制与自动布局，支持 AI 一句话生成与矢量导出",
+          icon: "bx:bx-sitemap",
+          color: "from-teal-500/10 to-emerald-500/5",
         },
         {
-          tag: "内置 AI 助手",
-          title: "OpenAI / Claude / Gemini / DeepSeek",
-          desc: "编辑器直接接入多模型服务，智能总结、语法校对、翻译与续写",
-          icon: "bx:bxs-brain",
-          color: "from-emerald-500/10 to-teal-500/5",
-        },
-        {
-          tag: "Remote MCP",
-          title: "AI Agent 智脑联动",
-          desc: "原生接入 Antigravity、Claude Code、Codex 智能读写与整理",
+          tag: "本机 ACP 协同",
+          title: "直连本机 AI Agent",
+          desc: "桌面端通过 ACP 直连 Codex、Antigravity、Claude Code、WorkBuddy、DeepSeek",
           icon: "bx:bxs-bot",
           color: "from-green-500/10 to-emerald-500/5",
         },
         {
-          tag: "微信排版",
-          title: "公众号一键美化复制",
-          desc: "专为中文创作者设计，Markdown 瞬间转为优雅公众号内联样式",
+          tag: "AI 伴侣侧边栏",
+          title: "常驻侧边栏与划词提炼",
+          desc: "多会话随时切换，支持选区一键解释、翻译、语法校对与智能润色",
+          icon: "bx:bxs-brain",
+          color: "from-emerald-500/10 to-teal-500/5",
+        },
+        {
+          tag: "Docker 部署",
+          title: "VPS & NAS 一键安装",
+          desc: "单行 curl 脚本极速启动，存储按需扩展，支持本地与 S3 兼容对象存储",
+          icon: "bx:bxl-docker",
+          color: "from-teal-600/10 to-emerald-600/5",
+        },
+        {
+          tag: "创作者排版",
+          title: "公众号一键美化与自定义 CSS",
+          desc: "公众号一键排版复制，支持单篇笔记字号行高与明暗 CSS 预设预览",
           icon: "bx:bx-copy",
           color: "from-emerald-500/10 to-teal-500/5",
         },
         {
-          tag: "富媒体支持",
-          title: "Mermaid / KaTeX / PDF",
-          desc: "原生渲染架构图、流程图与数学公式，支持单篇笔记 PDF/HTML 导出",
-          icon: "bx:bx-code-block",
-          color: "from-teal-500/10 to-emerald-500/5",
-        },
-        {
           tag: "数据主权",
           title: "无损 ZIP 离线归档",
-          desc: "SQLite 完整打包导出/导入，保留 Markdown、附件与历史版本",
+          desc: "标准 SQLite 存储，完整打包导出 Markdown、附件与历史版本",
           icon: "bx:bx-archive",
           color: "from-green-600/10 to-teal-500/5",
         },
@@ -275,32 +375,32 @@ export const siteCopy = {
           ],
         },
         {
-          title: "原生 AI Agent 联动与编辑器内置多模型",
-          summary: "内置 REST API、Remote MCP endpoint 与多模型集成，让 AI 真正成为个人知识库的智能副驾驶。",
+          title: "双协议 AI 协同：AI 伴侣侧边栏、本机 ACP Agent 与 Remote MCP",
+          summary: "内置 REST API、Remote MCP endpoint 与桌面端 ACP 协议，常驻伴侣侧边栏让 AI 真正成为个人知识库的智能副驾驶。",
           points: [
-            "内置 Remote MCP endpoint：直接授权 Antigravity、Claude Code、Codex 等 AI Agent 读取、生成与整理笔记。",
-            "支持接入自己的 AI 模型：无缝配置 OpenAI、Anthropic Claude、Google Gemini、DeepSeek 及自定义兼容接口。",
-            "智能编辑与提炼：在编辑器中随时对全文或选区进行要点提炼、语法校对、翻译、续写润色与知识地图生成。",
-            "数据打通：通过 Agent 轻松打通 Notion Database、飞书多维表格等工具，将碎片笔记沉淀为结构化数据。",
+            "桌面端 ACP 直连本机 Agent：直接调用本地运行的 Codex、Antigravity、Claude Code、WorkBuddy、DeepSeek Harness 等，零延迟深度协同。",
+            "常驻 AI 伴侣侧边栏：多会话随时切换，支持对笔记全文或选区进行一键总结、解释、翻译、语法校对与续写润色。",
+            "内置 Remote MCP endpoint：直接授权外部 AI 助手安全读取、生成与整理笔记，无缝打通外部知识生态。",
+            "接入自己的 AI 模型：无缝配置 OpenAI、Anthropic Claude、Google Gemini、DeepSeek 及自定义兼容端点。",
           ],
         },
         {
-          title: "经典三栏布局与专注模式",
-          summary: "保留印象笔记式的笔记本树、笔记列表和主编辑区，兼顾流畅富文本写作与 Markdown 源码自由切换。",
+          title: "经典三栏布局、专注模式与外观定制",
+          summary: "保留经典高效的三栏工作区（目录树 · 笔记列表 · 编辑写作），兼顾流畅富文本写作、Markdown 源码与个性化外观。",
           points: [
             "支持无限级嵌套笔记本，适合长期沉淀与结构化分类的大型个人知识库。",
             "桌面端一键开启全屏专注模式，笔记本拖拽排序，笔记支持多选批量移动与合并。",
-            "基于 TipTap 的富文本与 Markdown 双视图切换，并具备历史版本回溯与还原能力。",
+            "支持单篇笔记字号、行高与调色板独立设置，支持明暗模式自定义 CSS 预设与一览同屏预览。",
           ],
         },
         {
-          title: "创作者排版与富媒体渲染",
-          summary: "专为中文创作者与知识极客设计，支持微信公众号一键排版、Mermaid 架构图、KaTeX 公式与 PDF 预览。",
+          title: "可视化图表笔记与创作者排版",
+          summary: "笔记内原生支持思维导图、流程图与架构图，配合微信公众号一键排版、Mermaid 与数学公式，创作图文更自如。",
           points: [
+            "可视化图表笔记：笔记内原生绘制思维导图、流程图与架构图，支持 AI 一句话生成与自动布局，支持矢量导出。",
             "微信公众号一键排版复制：将 Markdown 瞬间转换为带优雅内联样式的公众号格式，直接粘贴发布。",
             "Mermaid 与 KaTeX 原生渲染：在笔记中流畅绘制架构图、时序图与数学公式，视图切换时保留源码。",
             "PDF 预览与通用附件：支持直观预览 PDF 文档，并可轻松插入 Office、压缩包及多媒体附件。",
-            "单篇笔记便捷导出：可将单篇笔记一键导出为 Markdown、HTML 或 PDF 格式。",
           ],
         },
         {
@@ -308,10 +408,10 @@ export const siteCopy = {
           summary: "覆盖 macOS、Windows、iOS、Android、浏览器剪藏插件与 Web/PWA，摆脱商业软件的设备数限制。",
           points: [
             "不限设备登录数：自建专属 API，彻底打碎商业笔记“免费版仅限 2 台设备”的枷锁。",
-            "macOS 桌面端：基于 Electron + Rust sidecar + SQLite，兼顾极致本地性能与离线编辑同步。",
-            "Windows x64：提供本地 SQLite 与自动更新；当前未使用 Authenticode 签名，安装时可能出现系统或组织策略警告。",
-            "移动原生端：iOS 原生 SwiftUI App（已上架 App Store）与 Android App（Google Play / APK），支持微信文章剪藏。",
-            "浏览器剪藏插件：Chrome、Microsoft Edge 与 Firefox 商店全上架，一键捕获网页全文与书签。",
+            "macOS 桌面端：基于 Electron + Rust sidecar + SQLite，兼顾极致本地性能、ACP 本机协同与离线编辑同步。",
+            "Windows x64：提供本地 SQLite、资源管理器右键“发送到 EdgeEver”与自动更新。",
+            "移动原生端：iOS 原生 SwiftUI App（已上架 App Store）与 Android App（Google Play / APK），支持撤销重做与微信文章剪藏。",
+            "全能浏览器剪藏：Chrome、Microsoft Edge 与 Firefox 全上架，支持网页全文、右键图片、X 推文与选中文本剪藏。",
           ],
         },
         {
@@ -338,10 +438,16 @@ export const siteCopy = {
           cta: "查看部署指南",
         },
         {
-          title: "从印象笔记迁移",
-          summary: "通过 EdgeEver MCP、evernote-backup 和 ENEX 导入脚本，把旧笔记库迁移到自托管实例。",
-          href: "/blog/evernote-migration-guide",
+          title: "第三方笔记平滑迁入",
+          summary: "原生一键导入印象笔记、Obsidian、Joplin，或通过 AI Agent (MCP) 极简无缝迁移 Notion、flomo、Memos。",
+          href: "/blog/note-migration-guide",
           cta: "查看迁移指南",
+        },
+        {
+          title: "20 个真机场景与实操指南",
+          summary: "浏览三栏写作、微信与全渠道剪藏、AI 导图/信息图/多维表格、本机 ACP 协同及海报排版实机演示。",
+          href: "/guides/best-practices",
+          cta: "查看实机案例",
         },
         {
           title: "AI Agent 进阶玩法",
@@ -355,8 +461,8 @@ export const siteCopy = {
   "en-US": {
     layout: {
       defaultDescription:
-        "EdgeEver is an open-source, AI-native knowledge base and Evernote alternative. Enjoy a classic three-pane workspace across macOS, Windows, Linux, iOS, Android, and Web Clipper, running within Cloudflare's free tier or on Docker.",
-      defaultTitle: "Open-Source, Self-Hosted Evernote Alternative | EdgeEver",
+        "EdgeEver is an AI-native, open-source alternative to Evernote and Obsidian, with built-in MCP, desktop ACP, instant sync, and a web clipper. Deploy on Cloudflare’s free tier or self-host with Docker.",
+      defaultTitle: "EdgeEver | AI-native open-source notes app",
       imageAlt: "EdgeEver notes app screenshot",
       ogLocale: "en_US",
     },
@@ -369,10 +475,12 @@ export const siteCopy = {
       dockerDeploy: "Docker",
       selfHostedAlternative: "Evernote alternative",
       migration: "Migrate from Evernote",
+      noteMigration: "Note Migration Guide",
       evernoteMigration: "Migrate from Evernote",
       memosMigration: "Migrate from Memos",
       notionMigration: "Migrate from Notion",
       flomoMigration: "Migrate from Flomo",
+      bestPractices: "Showcase",
       advancedPlay: "AI Agent plays",
       blog: "Blog",
       backToBlog: "Back to blog",
@@ -388,26 +496,29 @@ export const siteCopy = {
       openSource: "Open Source",
     },
     hero: {
-      slogan: siteTaglines["en-US"],
-      popHighlight: "Open-Source Evernote Alternative · Apps Across Platforms",
+      slogan: "An open-source alternative to Evernote and Obsidian with classic three-pane notebooks and instant sync. Deploy on Cloudflare’s free tier or self-host with Docker.",
+      popHighlight: "AI-native · MCP / ACP",
       demo: "Live demo",
       agentInstall: "Deploy with AI",
       getApps: "Get Apps:",
       clipper: "Clipper",
       windows: "Windows",
       linux: "Linux",
+      migrationTitle: "Migrate from Other Apps",
+      migrationSubtitle: "Native import for Evernote, Obsidian, Joplin & Notion, flomo migration",
       imageAlt: "EdgeEver product preview",
-      badgeText: "💡 All Platforms: macOS, Windows, Linux, iOS, Android, Web Clipper · Cloudflare Free Tier & 1-Line Docker Deploy",
+      badgeText: "💡 All Platforms: macOS, Windows, Linux, iOS, Android, Web Clipper · Native MCP & ACP Synergy · Cloudflare Free Tier & Docker",
     },
     bento: {
       eyebrow: "WHY EDGEEVER",
       heading: "Rebuilt for Self-Hosted Knowledge & AI Workflows",
       subheading: "Say goodbye to ads, device caps, and expensive subscriptions. Every detail is crafted for a fast, open, and private second brain.",
+      showcaseCta: "Explore 20 real-world workflows & screenshots",
       card1: {
         badge: "Classic UI",
         title: "Classic Three-Pane Layout, Faster & Lighter",
-        desc: "Preserves the notebook tree, note list, and main editor. Switch freely between rich text and Markdown source, with unlimited nesting depth and focus mode.",
-        subBadge: "Rich Text / Markdown Dual View",
+        desc: "Preserves the classic three-pane productivity workflow (Tree View · Note List · Editor). Switch freely between rich text and Markdown source, with unlimited nesting depth, focus mode, and light/dark custom CSS presets.",
+        subBadge: "Dual View / Focus Mode / Custom CSS",
         treeTitle: "Notebooks",
         folder1: "01_Work_Inbox",
         folder2: "02_Ideas_Drafts",
@@ -416,24 +527,26 @@ export const siteCopy = {
         listTitle: "Notes (18)",
         note1Title: "EdgeEver Architecture",
         note1Sub: "Cloudflare Workers / Docker & SQLite...",
-        note2Title: "Remote MCP Setup",
-        note2Sub: "Antigravity token setup guide...",
+        note2Title: "Local ACP Agent Connection",
+        note2Sub: "Codex / Antigravity local synergy...",
         editorTitle: "EdgeEver Architecture",
-        editorBody: "EdgeEver combines the classic Evernote 3-pane layout with AI Agent synergy and flexible deployment options.",
+        editorBody: "EdgeEver combines the classic 3-pane layout with AI Agent synergy and flexible deployment options.",
         editorSaveTag: "Auto-saved to SQLite",
       },
       card2: {
         badge: "AI Native",
-        title: "Native AI Agent & Built-in LLM Models",
-        desc: "Built-in Remote MCP endpoint connects Antigravity, Claude Code, and Codex; in-editor AI supports OpenAI, Claude, Gemini, and DeepSeek for summarization and editing.",
-        mockupStatus: "MCP & AI Connected",
-        mockupCmd: "> mcp.search_notes(\"EdgeEver\")",
-        mockupResult: "Found relevant notes. Generated multi-model summary & tags automatically.",
+        title: "Companion Sidebar & Local ACP Synergy",
+        desc: "The persistent companion sidebar supports multi-chat threads and instant text selection actions. Desktop connects directly to local coding agents via ACP (Codex, Antigravity, Claude Code, WorkBuddy), while Remote MCP allows external agents to read and organize notes.",
+        subBadge: "ACP + Remote MCP",
+        mockupStatus: "ACP Local Agent & Sidebar Ready",
+        mockupCmd: "> Analyze selected text & expand mind map",
+        mockupResult: "Core insights extracted. Structured mind map branches created in the note.",
       },
       card3: {
         badge: "Flexible Deploy",
         title: "Cloudflare Free Tier, or 1-Line Docker Deploy",
         desc: "Personal use typically fits within Cloudflare's free tier (about 150k notes & 50k images), or deploy with Docker on your VPS, NAS, or private server and scale storage as needed.",
+        subBadge: "Cloudflare Native / Docker",
         price: "$0",
         unit: "/ mo",
         sub: "Within Cloudflare's Free Tier",
@@ -442,92 +555,94 @@ export const siteCopy = {
       },
       card4: {
         badge: "Creator Tools",
-        title: "One-Click Styled Copy, Mermaid & PDF",
-        desc: "Designed for creators: convert Markdown into styled HTML with inline CSS for Substack, Medium, or newsletters. Native Mermaid diagrams, KaTeX formulas & PDF preview.",
-        srcTag: "Markdown Source",
-        actionBtn: "One-Click Styled Copy",
-        previewTitle: "# Heading 1: Rich Text & CSS Styling",
-        previewBody: "With styled inline CSS, instantly paste into Substack, Medium, or newsletters.",
+        title: "Visual Diagram Notes & One-Click Styled Copy",
+        desc: "Create native mind maps, flowcharts, and architecture diagrams directly in notes with one-prompt AI generation and auto-layout. One-click Markdown conversion to styled HTML for Substack, Medium, or WeChat, plus native Mermaid & LaTeX.",
+        subBadge: "Diagrams / Flowcharts / Styled Copy",
+        srcTag: "Visual Diagrams / Styled Copy",
+        actionBtn: "Generate & Copy",
+        previewTitle: "# Mind Maps, Flowcharts & Styled Copy",
+        previewBody: "Structured diagrams sync across devices with vector export; rich text pastes cleanly into Substack or newsletter editors.",
       },
       card5: {
         badge: "Data Sovereignty",
         title: "Apps Across Platforms & Lossless ZIP Backup",
-        desc: "Available on macOS, Windows, Linux, native iOS (SwiftUI), Android (Google Play/APK), and Web Clipper. Lossless ZIP export and standard SQLite provide full ownership.",
+        desc: "Available on macOS, Windows, Linux, native iOS (SwiftUI), Android, and full-featured Web Clipper. Lossless ZIP export and standard SQLite ensure total ownership.",
+        subBadge: "Multi-Platform + ZIP",
         archiveTitle: "edgeever-backup.zip",
         archiveSub: "Markdown + Attachments + Revision History",
       },
     },
     marquee: {
-      title: "Apps Across Platforms, Flexible Deploy & AI Synergy",
-      subtitle: "From macOS, native iOS & Android apps to Docker self-hosting, styled creator copying, and Remote MCP collaboration.",
+      title: "Native Architecture, Flexible Deploy & AI Synergy",
+      subtitle: "From local SQLite offline sync and ACP / Remote MCP agent workflows to Docker self-hosting and creator styling.",
       items: [
         {
           tag: "macOS Desktop",
           title: "Electron + Rust + SQLite",
-          desc: "Local SQLite mirror for instant offline capture, incremental sync & focus mode",
+          desc: "Local SQLite mirror with ACP local agent support, focus mode & instant offline capture",
           icon: "bx:bxl-apple",
           color: "from-emerald-500/10 to-teal-500/5",
         },
         {
           tag: "iOS Native App",
           title: "Native SwiftUI Architecture",
-          desc: "Available on App Store with smooth native feel and offline SQLite sync",
+          desc: "Published on App Store with share-sheet clipping, undo/redo & offline SQLite sync",
           icon: "bx:bx-mobile",
           color: "from-teal-500/10 to-emerald-500/5",
         },
         {
           tag: "Android App",
           title: "Google Play & Signed APK",
-          desc: "Available on Google Play with offline capture and share-sheet clipping",
+          desc: "Available on Google Play with offline editing, undo/redo & share-sheet clipping",
           icon: "bx:bxl-android",
           color: "from-green-500/10 to-emerald-500/5",
         },
         {
           tag: "Web Clipper",
           title: "Chrome, Edge & Firefox",
-          desc: "Published on all major extension stores for clipping full articles & bookmarks",
+          desc: "Published on all stores: clip full pages, right-click images, X posts & selections",
           icon: "bx:bx-extension",
           color: "from-emerald-600/10 to-green-500/5",
         },
         {
-          tag: "Docker Deploy",
-          title: "VPS & NAS 1-Line Install",
-          desc: "Fast curl script deployment supporting local filesystem and S3 OSS",
-          icon: "bx:bxl-docker",
-          color: "from-teal-600/10 to-emerald-600/5",
+          tag: "Visual Diagrams",
+          title: "Mind Maps, Flowcharts & Architectures",
+          desc: "Native diagramming in notes with auto-layout, 1-prompt AI generation & vector export",
+          icon: "bx:bx-sitemap",
+          color: "from-teal-500/10 to-emerald-500/5",
         },
         {
-          tag: "In-Editor AI",
-          title: "OpenAI / Claude / Gemini / DeepSeek",
-          desc: "Connect your own models directly for summarization, proofreading & writing",
-          icon: "bx:bxs-brain",
-          color: "from-emerald-500/10 to-teal-500/5",
-        },
-        {
-          tag: "Remote MCP",
-          title: "AI Agent Synergy",
-          desc: "Connect Antigravity, Claude Code & Codex for smart knowledge operations",
+          tag: "Local ACP Synergy",
+          title: "Direct Local Agent Connection",
+          desc: "Desktop connects directly via ACP to Codex, Antigravity, Claude Code, WorkBuddy, DeepSeek",
           icon: "bx:bxs-bot",
           color: "from-green-500/10 to-emerald-500/5",
         },
         {
-          tag: "Creator Copy",
-          title: "One-Click Styled Rich Text",
-          desc: "Convert Markdown into beautiful styled HTML for Substack, Medium & newsletters",
+          tag: "Companion Sidebar",
+          title: "Persistent Sidebar & Text Selection Actions",
+          desc: "Multi-chat switching with instant explain, translate, proofread & rewrite for selections",
+          icon: "bx:bxs-brain",
+          color: "from-emerald-500/10 to-teal-500/5",
+        },
+        {
+          tag: "Docker Deploy",
+          title: "VPS & NAS 1-Line Install",
+          desc: "Fast curl deployment with scalable storage, supporting local disks and S3 buckets",
+          icon: "bx:bxl-docker",
+          color: "from-teal-600/10 to-emerald-600/5",
+        },
+        {
+          tag: "Creator Styling",
+          title: "Styled Copy & Custom Note CSS",
+          desc: "One-click styled copy for newsletters; customize font size, line height & light/dark CSS",
           icon: "bx:bx-copy",
           color: "from-emerald-500/10 to-teal-500/5",
         },
         {
-          tag: "Rich Media",
-          title: "Mermaid / KaTeX / PDF",
-          desc: "Render architecture diagrams and math formulas natively; export to PDF/HTML",
-          icon: "bx:bx-code-block",
-          color: "from-teal-500/10 to-emerald-500/5",
-        },
-        {
           tag: "Data Sovereignty",
           title: "Lossless ZIP Archive",
-          desc: "Full SQLite export and recovery with Markdown, attachments & revision history",
+          desc: "Standard SQLite with lossless export of Markdown, attachments & revision history",
           icon: "bx:bx-archive",
           color: "from-green-600/10 to-teal-500/5",
         },
@@ -546,32 +661,32 @@ export const siteCopy = {
           ],
         },
         {
-          title: "Native AI Agent Synergy & In-Editor Multi-Model Assistants",
-          summary: "Built-in REST API, Remote MCP endpoint, and multi-model integration turn AI into a true copilot for your notes.",
+          title: "Dual AI Synergy: Companion Sidebar, Local ACP Agents & Remote MCP",
+          summary: "Built-in REST API, Remote MCP endpoint, and desktop ACP protocol turn AI into a true copilot for your knowledge base.",
           points: [
-            "Remote MCP Endpoint: Authorize Antigravity, Claude Code, and Codex to read, summarize, and organize your knowledge base.",
+            "Desktop ACP Local Agent Connection: Connect directly to local agents such as Codex, Antigravity, Claude Code, WorkBuddy, DeepSeek Harness with zero latency.",
+            "Persistent AI Companion Sidebar: Switch between multiple chat threads and instantly explain, translate, proofread, and polish selected text.",
+            "Built-in Remote MCP Endpoint: Authorize external AI assistants to safely read, create, and organize notes across your workflows.",
             "Connect Your Own AI Models: Support for OpenAI, Anthropic Claude, Google Gemini, DeepSeek, and custom compatible endpoints.",
-            "In-Editor AI Actions: Summarize, polish, translate, extract action items, and continue writing with a single click.",
-            "Ecosystem Integration: Sync seamlessly with Notion databases and Feishu Bitable, transforming raw thoughts into structured data.",
           ],
         },
         {
-          title: "Classic Three-Pane Workflow & Focus Mode",
-          summary: "Preserves the notebook tree, note list, and editor while supporting rich text and Markdown source dual view.",
+          title: "Classic Three-Pane Workflow, Focus Mode & Appearance",
+          summary: "Preserves the classic three-pane productivity workflow (Tree View · Note List · Editor) while supporting rich text, Markdown source, and custom appearance presets.",
           points: [
             "Unlimited nested notebooks for long-term personal knowledge bases.",
             "Full-screen focus mode on desktop, drag-and-drop notebook reordering, and multi-note batch move or merge.",
-            "TipTap-based rich text and Markdown dual view with full note revision history and rollback capabilities.",
+            "Independent font size, line height, and palette settings with light/dark custom CSS presets and side-by-side preview.",
           ],
         },
         {
-          title: "Creator Tools & Rich Media Rendering",
-          summary: "Designed for content creators and technical thinkers, supporting styled rich copy, Mermaid diagrams, KaTeX formulas, and PDF preview.",
+          title: "Visual Diagram Notes & Creator Tools",
+          summary: "Native mind maps, flowcharts, and architecture diagrams inside notes, combined with styled rich copy, Mermaid, and math formulas.",
           points: [
+            "Visual Diagram Notes: Create mind maps, flowcharts, and architecture diagrams natively with one-prompt AI generation and vector export.",
             "One-Click Styled Copy: Instantly converts Markdown into styled HTML with inline CSS for Substack, Medium, or newsletters.",
             "Native Mermaid & KaTeX: Render architecture diagrams, flowcharts, and mathematical equations with editable source code.",
             "PDF Preview & Universal Attachments: Preview PDF documents inline, and attach Office files, archives, and multimedia easily.",
-            "Single-Note Export: Conveniently export individual notes to Markdown, HTML, or PDF formats.",
           ],
         },
         {
@@ -579,10 +694,10 @@ export const siteCopy = {
           summary: "Available across macOS, Windows, iOS, Android, browser Web Clipper, and Web/PWA, freeing you from commercial device caps.",
           points: [
             "Unlimited Devices: Self-hosted API eliminates commercial restrictions like the '2-device login limit'.",
-            "macOS Desktop App: Electron + Rust sidecar + SQLite for blazing fast local performance and offline sync.",
-            "Windows x64: Local SQLite and automatic updates; the current build is not Authenticode-signed, so Windows or organization policy may warn or block installation.",
-            "Mobile Native Apps: Native SwiftUI iOS App (on App Store) and Android App (on Google Play & GitHub APK).",
-            "Web Clipper Extension: Official extensions on Chrome Web Store, Microsoft Edge, and Firefox Add-ons.",
+            "macOS Desktop App: Electron + Rust sidecar + SQLite for blazing fast local performance, ACP synergy, and offline sync.",
+            "Windows x64: Local SQLite, Explorer right-click 'Send to EdgeEver', and automatic updates.",
+            "Mobile Native Apps: Native SwiftUI iOS App (on App Store) and Android App (on Google Play & GitHub APK) with undo/redo and WeChat clipping.",
+            "Web Clipper Extension: Official extensions on Chrome, Edge, and Firefox for full articles, right-click images, X posts, and selections.",
           ],
         },
         {
@@ -609,10 +724,16 @@ export const siteCopy = {
           cta: "Read deployment guide",
         },
         {
-          title: "Migrate from Evernote",
-          summary: "Use EdgeEver MCP, evernote-backup, and the ENEX import script to migrate an old notes library into your self-hosted instance.",
-          href: "/blog/evernote-migration-guide",
+          title: "Migrate from Third-Party Notes",
+          summary: "Native one-click import for Evernote, Obsidian, and Joplin, or leverage AI Agent & MCP for Notion, flomo, and Memos.",
+          href: "/blog/note-migration-guide",
           cta: "Read migration guide",
+        },
+        {
+          title: "20 Real-World Workflows",
+          summary: "Visual walkthrough of three-pane editing, omnichannel clipping, AI diagrams & databases, local ACP agents, and poster design.",
+          href: "/guides/best-practices",
+          cta: "View showcase",
         },
         {
           title: "AI Agent advanced play",
@@ -624,4 +745,10 @@ export const siteCopy = {
     },
   },
   ja: jaSiteCopy,
+  pl: plSiteCopy,
+  "zh-TW": zhTwSiteCopy,
+  es: esSiteCopy,
+  de: deSiteCopy,
+  fr: frSiteCopy,
+  ru: ruSiteCopy,
 } as const;

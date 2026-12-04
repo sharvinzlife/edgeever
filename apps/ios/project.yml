@@ -14,6 +14,9 @@ packages:
   Pow:
     url: https://github.com/EmergeTools/Pow
     from: 1.0.0
+  ZIPFoundation:
+    url: https://github.com/weichsel/ZIPFoundation
+    exactVersion: 0.9.20
 settings:
   base:
     SWIFT_VERSION: "5.0"
@@ -42,16 +45,27 @@ targets:
       - path: EdgeEver
         excludes:
           - Resources/Info.plist
+          - Resources/EditorBundle/assets
+      - path: Shared
+      - path: ../desktop/src/main/wechat-chat-transcript.cjs
+        buildPhase: resources
+      - path: EdgeEver/Resources/EditorBundle/assets
+        type: folder
+        buildPhase: resources
     resources:
       - path: EdgeEver/Resources/Assets.xcassets
       - path: EdgeEver/Resources/Localizable.xcstrings
       - path: EdgeEver/Resources/PrivacyInfo.xcprivacy
       - path: EdgeEver/Resources/EditorBundle
+        excludes:
+          - assets
     dependencies:
       - package: GRDB
         product: GRDB
       - package: Pow
         product: Pow
+      - package: ZIPFoundation
+        product: ZIPFoundation
       - target: ShareExtension
     embed:
       - path: ShareExtension.appex
@@ -67,12 +81,16 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         SWIFT_STRICT_CONCURRENCY: complete
-        ENABLE_TESTABILITY: true
         # Always Automatic: Xcode Cloud needs managed Development + Distribution
         # profiles. Local App Store export still uses ExportOptions.plist (manual
         # profiles) in Scripts/archive-app-store.sh.
         DEVELOPMENT_TEAM: 9KA3NM38B6
         CODE_SIGN_STYLE: Automatic
+      configs:
+        Debug:
+          ENABLE_TESTABILITY: true
+        Release:
+          ENABLE_TESTABILITY: false
     info:
       path: EdgeEver/Resources/Info.plist
       properties:
@@ -84,6 +102,7 @@ targets:
           - en
           - zh-Hans
           - ja
+          - pl
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
@@ -115,6 +134,9 @@ targets:
       - path: ShareExtension
         excludes:
           - Info.plist
+      - path: Shared
+      - path: EdgeEver/Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
     settings:
       base:
         # Keep the existing App Store App ID used by the previous RN share extension.

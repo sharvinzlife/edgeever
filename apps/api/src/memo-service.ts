@@ -1,16 +1,26 @@
+import { hasPosterDocumentMarker, parsePosterDocument, hasWhiteboardDocumentMarker, parseWhiteboardDocument } from "@edgeever/shared";
 import {
   createExcerpt,
   DEFAULT_MEMO_TITLE,
   docToMarkdown,
   docToText,
   emptyDoc,
+  getImageOnlyDocumentImages,
   markdownToDoc,
   mergeMemoDocs,
   resolveMemoContentDoc,
   resolveMergedMemoTitle,
   isSuspiciousMemoOverwrite,
+  SUSPICIOUS_MEMO_OVERWRITE_ERROR,
+  SUSPICIOUS_MEMO_OVERWRITE_MESSAGE,
   isMemoEditBindingValid,
+  listTableAttachmentResourceIds,
   normalizeTags,
+  parseTableDocument,
+  type TableDocument,
+  type TableRecord,
+  type TableRowReceipt,
+  TABLE_VIEW_SCHEMA_VERSION,
   type MemoDetail,
   type MemoEditSession,
   type MemoSummary,
@@ -20,18 +30,20 @@ import {
 import { auditStatement } from "./audit";
 import type { AppContext, AuditActor, AuthContext, Bindings } from "./api-context";
 import { AppError } from "./app-error";
-import { createId, isoNow, parseJsonArray } from "./entity-utils";
-import { workspaceInboxId } from "./notebook-service";
+import { isTableMigrationPausedError } from "./database-errors";
+import { clampNumber, createId, isoNow, parseJsonArray } from "./entity-utils";
+import { notebookExists, workspaceInboxId } from "./notebook-service";
+import { softDeleteMemoStatements } from "./memo-trash-statements";
 import { sha256 } from "./hash-utils";
 import { getRequiredString } from "./mcp-json-rpc";
 import {
   escapeLike,
-  listMemos,
   mapMemoSummary,
-  toFtsQuery,
+  sharedTableSearch,
   type MemoSummaryRow,
 } from "./memo-list-service";
 import {
+  buildMemoSearchQuery,
   deleteMemoSearchDocumentsStatement,
   upsertMemoSearchDocumentStatement,
 } from "./memo-search-index";
@@ -39,20 +51,27 @@ import {
   createMemoRevisionStatement as createMemoRevisionStatementService,
   shouldSnapshotMemoRevision as shouldSnapshotMemoRevisionService,
 } from "./memo-revision-service";
-import { getNotebook } from "./notebook-service";
 import { deleteStoredObjects } from "./object-storage";
 import { getAuditActor, getWorkspaceId } from "./request-auth";
+import {
+  assertNotebookAccess,
+  memoNotebookAccessSql,
+  notebookAccessBinds,
+  type NotebookAccess,
+} from "./token-notebook-access";
 import type { DatabaseAdapter, PreparedStatementAdapter } from "./storage-contract";
+import { SharedTableStore } from "./shared-table-store";
+import { compactSharedMemo, hydrateSharedMemo, hydrateSharedMemoRows, readActiveTableStorage, readSharedMemoMarkdown } from "./table-memo-storage";
+import { dropSavedIndexesForMemos } from "./shared-table-index";
 
 // Internal callers can bind a reviewed operation and its receipt to the same
 // atomic batch as the existing memo mutation. Never populated from HTTP input.
 export type MemoMutationCommit = {
   before: PreparedStatementAdapter[];
   after: (memoId: string) => PreparedStatementAdapter[];
+  restoreRevision?: { id: string; revision: number };
 };
 
-const clampNumber = (value: number, min: number, max: number) =>
-  Number.isNaN(value) ? min : Math.min(Math.max(value, min), max);
 
 export type MemoDetailRow = MemoSummaryRow & {
   content_json: string;
@@ -62,6 +81,8 @@ export type MemoDetailRow = MemoSummaryRow & {
   merge_source_count: number;
   merged_into_memo_id: string | null;
   content_hash: string;
+  shared_table_revision?: number | null;
+  stored_shared_table_revision?: number | null;
 };
 
 type MemoEditSessionRow = {
@@ -96,6 +117,7 @@ export const mapMemoDetail = (row: MemoDetailRow): MemoDetail => ({
   contentMarkdown: row.content_markdown,
   contentText: row.content_text,
   contentHash: row.content_hash,
+  ...(row.shared_table_revision != null ? { sharedTableRevision: row.shared_table_revision } : {}),
   sourceMemoIds: parseJsonArray(row.source_memo_ids),
   mergeSourceCount: row.merge_source_count,
   mergedIntoMemoId: row.merged_into_memo_id,
@@ -131,7 +153,14 @@ export const getCurrentWorkspaceIdentity = async (db: DatabaseAdapter, auth: Aut
     },
     authorization: {
       kind: auth.kind === "agent" ? "api_token" : "user_session",
-      ...(auth.kind === "agent" ? { tokenName: auth.username, scopes: auth.scopes } : {}),
+      ...(auth.kind === "agent"
+        ? {
+            tokenName: auth.username,
+            scopes: auth.scopes,
+            notebookAccess: auth.notebookAccess ?? null,
+            notebookAccessLevel: auth.notebookAccessLevel ?? "read",
+          }
+        : {}),
     },
     dataIsolation: {
       workspaceScoped: true,
@@ -155,6 +184,26 @@ export const normalizeSearchTimeBound = (value: string | null | undefined, bound
   return expanded;
 };
 
+export type MemoSearchSummary = MemoSummary & { snippet?: string };
+
+const memoSearchSnippet = (text: string, query: string) => {
+  const escapePattern = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const phraseMatch = new RegExp(escapePattern(query), "iu").exec(text);
+  const terms = [...new Set(buildMemoSearchQuery(query).highlightTerms)].slice(0, 12);
+  const match = phraseMatch ?? (terms.length
+    ? new RegExp(terms.map(escapePattern).join("|"), "iu").exec(text)
+    : null);
+  if (!match) return undefined;
+
+  // Keep surrogate pairs intact and reserve space for truncation markers.
+  let start = Math.max(0, match.index - 80);
+  if (start > 0 && /[\uDC00-\uDFFF]/.test(text[start])) start--;
+  const prefix = start > 0 ? "…" : "";
+  const passage = Array.from(text.slice(start, start + 400)).slice(0, 198).join("");
+  const suffix = start + passage.length < text.length ? "…" : "";
+  return prefix + passage + suffix;
+};
+
 export const searchMemoSummaries = async (
   db: DatabaseAdapter,
   options: {
@@ -168,9 +217,11 @@ export const searchMemoSummaries = async (
     updatedBefore?: string | null;
     isPinned?: boolean | null;
     hasResources?: boolean | null;
+    poster?: boolean | null;
     limit: number;
+    notebookAccess?: NotebookAccess;
   }
-): Promise<MemoSummary[]> => {
+): Promise<MemoSearchSummary[]> => {
   const q = options.query?.trim();
   const notebookId = options.notebookId?.trim() || null;
   const tags = normalizeTags(options.tags ?? []);
@@ -185,6 +236,11 @@ export const searchMemoSummaries = async (
   if (notebookId) {
     filters.push("m.notebook_id = ?");
     binds.push(notebookId);
+  }
+
+  if (options.notebookAccess?.restricted) {
+    filters.push(memoNotebookAccessSql("m.notebook_id", options.notebookAccess, "read"));
+    binds.push(...notebookAccessBinds(options.notebookAccess, "read"));
   }
 
   for (const tag of tags) {
@@ -225,54 +281,113 @@ export const searchMemoSummaries = async (
     );
   }
 
+  if (typeof options.poster === "boolean") {
+    filters.push("(instr(c.content_markdown, '<!-- edgeever-poster-v1:') > 0) = ?");
+    binds.push(options.poster ? 1 : 0);
+  }
+
   if (q) {
-    const ftsQuery = toFtsQuery(q);
+    const searchQuery = buildMemoSearchQuery(q);
     const likeQuery = `%${escapeLike(q)}%`;
+    const tableMatches = sharedTableSearch(q, options.workspaceId);
 
-    if (ftsQuery) {
-      const rows = await db
-        .prepare(
-          `WITH raw_matches(memo_id, rank) AS (
-             SELECT memo_id, bm25(memos_fts)
-             FROM memos_fts
-             WHERE memos_fts MATCH ?
+    const mapSearchResults = (rows: MemoSummaryRow[]) => rows.map((row) => {
+      const memo = mapMemoSummary(row);
+      const snippet = memoSearchSnippet(row.content_text ?? "", q);
+      return snippet ? { ...memo, snippet } : memo;
+    });
 
-             UNION ALL
+    if (searchQuery.strict) {
+      const coverageJson = searchQuery.coverageTerms.length
+        ? JSON.stringify(searchQuery.coverageTerms)
+        : null;
+      const runFtsSearch = async (ftsExpr: string, includeCoverage: boolean) => {
+        const coverageSql = includeCoverage && coverageJson
+          ? `(SELECT COUNT(*) FROM json_each(?) qt WHERE instr(lower(coalesce(m.title, '') || ' ' || c.content_text || ' ' || m.tags_json), qt.value) > 0)`
+          : "0";
+        const coverageBinds = includeCoverage && coverageJson ? [coverageJson] : [];
+        return db
+          .prepare(
+            `WITH raw_matches(memo_id, rank) AS (
+               SELECT memo_id, bm25(memos_fts)
+               FROM memos_fts
+               WHERE memos_fts MATCH ?
 
-             SELECT m.id, 100.0
-             FROM memos m
+               UNION ALL
+
+               SELECT hits.table_id, 100.0 FROM (${tableMatches.sql}) hits
+
+               UNION ALL
+
+               SELECT m.id, 100.0
+               FROM memo_search_documents s
+               CROSS JOIN memos m ON m.id = s.memo_id
+               INNER JOIN memo_contents c ON c.memo_id = m.id
+               WHERE s.segmented_version = 0
+                 AND (m.title LIKE ? ESCAPE '\\'
+                   OR c.content_text LIKE ? ESCAPE '\\'
+                   OR m.tags_json LIKE ? ESCAPE '\\')
+             ),
+             search_matches AS (
+               SELECT memo_id, MIN(rank) AS rank
+               FROM raw_matches
+               GROUP BY memo_id
+             )
+             SELECT m.id, m.notebook_id, m.title, m.excerpt, m.tags_json, m.is_pinned,
+                    m.is_archived, m.is_deleted, m.created_at, m.updated_at, m.deleted_at, c.revision,
+                    c.content_text, (instr(c.content_markdown, '<!-- edgeever-poster-v1:') > 0) AS is_poster, (instr(c.content_markdown, '<!-- edgeever-whiteboard-v1:') > 0) AS is_whiteboard,
+                    ${coverageSql} AS coverage
+             FROM search_matches s
+             CROSS JOIN memos m ON m.id = s.memo_id
              INNER JOIN memo_contents c ON c.memo_id = m.id
-             WHERE m.title LIKE ? ESCAPE '\\'
-                OR c.content_text LIKE ? ESCAPE '\\'
-                OR m.tags_json LIKE ? ESCAPE '\\'
-           ),
-           search_matches AS (
-             SELECT memo_id, MIN(rank) AS rank
-             FROM raw_matches
-             GROUP BY memo_id
-           )
-           SELECT m.id, m.notebook_id, m.title, m.excerpt, m.tags_json, m.is_pinned,
-                  m.is_archived, m.is_deleted, m.created_at, m.updated_at, m.deleted_at, c.revision,
-                  c.content_text
-           FROM search_matches s
-           INNER JOIN memos m ON m.id = s.memo_id
-           INNER JOIN memo_contents c ON c.memo_id = m.id
-           WHERE ${filters.join(" AND ")}
-           ORDER BY s.rank ASC, m.is_pinned DESC, m.updated_at DESC
-           LIMIT ?`
-        )
-        .bind(ftsQuery, likeQuery, likeQuery, likeQuery, ...binds, limit)
-        .all<MemoSummaryRow>();
+             WHERE ${filters.join(" AND ")}
+             ORDER BY coverage DESC, s.rank ASC, m.is_pinned DESC, m.updated_at DESC
+             LIMIT ?`,
+          )
+          .bind(ftsExpr, ...tableMatches.bindings, likeQuery, likeQuery, likeQuery, ...coverageBinds, ...binds, limit)
+          .all<MemoSummaryRow>();
+      };
 
-      return rows.results.map(mapMemoSummary);
+      const strictRows = await runFtsSearch(searchQuery.strict, false);
+      let combined = strictRows.results;
+      if (combined.length < limit && searchQuery.relaxed && searchQuery.relaxed !== searchQuery.strict) {
+        const relaxedRows = await runFtsSearch(searchQuery.relaxed, true);
+        const seen = new Set(combined.map((row) => row.id));
+        combined = [
+          ...combined,
+          ...relaxedRows.results.filter((row) => !seen.has(row.id)),
+        ].slice(0, limit);
+      }
+
+      return mapSearchResults(combined);
     }
+
+    const fallbackRows = await db
+      .prepare(
+        `SELECT m.id, m.notebook_id, m.title, m.excerpt, m.tags_json, m.is_pinned,
+                m.is_archived, m.is_deleted, m.created_at, m.updated_at, m.deleted_at, c.revision,
+                c.content_text, (instr(c.content_markdown, '<!-- edgeever-poster-v1:') > 0) AS is_poster, (instr(c.content_markdown, '<!-- edgeever-whiteboard-v1:') > 0) AS is_whiteboard
+         FROM memos m
+         INNER JOIN memo_contents c ON c.memo_id = m.id
+         WHERE ${filters.join(" AND ")}
+           AND (m.title LIKE ? ESCAPE '\\'
+             OR c.content_text LIKE ? ESCAPE '\\'
+             OR m.tags_json LIKE ? ESCAPE '\\'
+             OR m.id IN (SELECT table_id FROM (${tableMatches.sql})))
+         ORDER BY m.is_pinned DESC, m.updated_at DESC
+         LIMIT ?`,
+      )
+      .bind(...binds, likeQuery, likeQuery, likeQuery, ...tableMatches.bindings, limit)
+      .all<MemoSummaryRow>();
+
+    return mapSearchResults(fallbackRows.results);
   }
 
   const rows = await db
     .prepare(
       `SELECT m.id, m.notebook_id, m.title, m.excerpt, m.tags_json, m.is_pinned,
               m.is_archived, m.is_deleted, m.created_at, m.updated_at, m.deleted_at, c.revision,
-              c.content_text
+              c.content_text, (instr(c.content_markdown, '<!-- edgeever-poster-v1:') > 0) AS is_poster, (instr(c.content_markdown, '<!-- edgeever-whiteboard-v1:') > 0) AS is_whiteboard
        FROM memos m
        INNER JOIN memo_contents c ON c.memo_id = m.id
        WHERE ${filters.join(" AND ")}
@@ -287,31 +402,40 @@ export const searchMemoSummaries = async (
 
 export const listMemosForMcp = async (
   db: DatabaseAdapter,
-  options: { workspaceId: string; notebookId?: string | null; limit: number; offset: number; includeContent: boolean; includeDeleted: boolean }
+  options: { workspaceId: string; notebookId?: string | null; limit: number; offset: number; includeContent: boolean; includeDeleted: boolean; poster?: boolean | null; notebookAccess?: NotebookAccess }
 ) => {
   const notebookId = options.notebookId?.trim() || null;
   const limit = clampNumber(options.limit, 1, 100);
   const offset = clampNumber(options.offset, 0, 100_000);
   const pageSize = limit + 1;
+  const posterFilter = typeof options.poster === "boolean"
+    ? `(instr(c.content_markdown, '<!-- edgeever-poster-v1:') > 0) = ${options.poster ? 1 : 0}`
+    : "1 = 1";
   const deletedFilter = options.includeDeleted ? "1 = 1" : "m.is_deleted = 0";
+  const accessFilter = options.notebookAccess?.restricted
+    ? `AND ${memoNotebookAccessSql("m.notebook_id", options.notebookAccess, "read")}`
+    : "";
+  const accessBinds = options.notebookAccess?.restricted
+    ? notebookAccessBinds(options.notebookAccess, "read")
+    : [];
 
   if (options.includeContent) {
     const rows = await db
       .prepare(
         `SELECT m.id, m.notebook_id, m.title, m.excerpt, m.tags_json, m.is_pinned,
                 m.is_archived, m.is_deleted, m.created_at, m.updated_at, m.deleted_at, c.revision,
-                c.content_json, c.content_markdown, c.content_text, c.content_hash,
+                c.content_json, c.content_markdown, c.content_text, c.content_hash, c.shared_table_revision,
                 m.source_memo_ids, m.merge_source_count, m.merged_into_memo_id
          FROM memos m
-         INNER JOIN memo_contents c ON c.memo_id = m.id
-         WHERE m.workspace_id = ? AND ${deletedFilter}
+         INNER JOIN memo_contents_for_read c ON c.memo_id = m.id
+         WHERE m.workspace_id = ? AND ${deletedFilter} AND ${posterFilter} ${accessFilter}
            AND (? IS NULL OR m.notebook_id = ?)
          ORDER BY m.updated_at DESC, m.id ASC
          LIMIT ? OFFSET ?`
       )
-      .bind(options.workspaceId, notebookId, notebookId, pageSize, offset)
+      .bind(options.workspaceId, ...accessBinds, notebookId, notebookId, pageSize, offset)
       .all<MemoDetailRow>();
-    const page = rows.results.slice(0, limit).map(mapMemoDetail);
+    const page = (await hydrateSharedMemoRows(db, options.workspaceId, rows.results.slice(0, limit))).map(mapMemoDetail);
 
     return {
       memos: page,
@@ -326,15 +450,15 @@ export const listMemosForMcp = async (
     .prepare(
       `SELECT m.id, m.notebook_id, m.title, m.excerpt, m.tags_json, m.is_pinned,
               m.is_archived, m.is_deleted, m.created_at, m.updated_at, m.deleted_at, c.revision,
-              c.content_text
+              c.content_text, (instr(c.content_markdown, '<!-- edgeever-poster-v1:') > 0) AS is_poster, (instr(c.content_markdown, '<!-- edgeever-whiteboard-v1:') > 0) AS is_whiteboard
        FROM memos m
        INNER JOIN memo_contents c ON c.memo_id = m.id
-       WHERE m.workspace_id = ? AND ${deletedFilter}
+       WHERE m.workspace_id = ? AND ${deletedFilter} AND ${posterFilter} ${accessFilter}
          AND (? IS NULL OR m.notebook_id = ?)
        ORDER BY m.updated_at DESC, m.id ASC
        LIMIT ? OFFSET ?`
     )
-    .bind(options.workspaceId, notebookId, notebookId, pageSize, offset)
+    .bind(options.workspaceId, ...accessBinds, notebookId, notebookId, pageSize, offset)
     .all<MemoSummaryRow>();
   const page = rows.results.slice(0, limit).map(mapMemoSummary);
 
@@ -352,19 +476,106 @@ export const getMemoDetailRow = async (
   workspaceId: string,
   id: string,
   includeDeleted = false
-): Promise<MemoDetailRow | null> =>
-  db
+): Promise<MemoDetailRow | null> => {
+  const row = await db
     .prepare(
       `SELECT m.id, m.notebook_id, m.title, m.excerpt, m.tags_json, m.is_pinned,
               m.is_archived, m.is_deleted, m.created_at, m.updated_at, m.deleted_at, c.revision,
-              c.content_json, c.content_markdown, c.content_text, c.content_hash,
+              c.content_json, c.content_markdown, c.content_text, c.content_hash, c.shared_table_revision, c.stored_shared_table_revision,
               m.source_memo_ids, m.merge_source_count, m.merged_into_memo_id
        FROM memos m
-       INNER JOIN memo_contents c ON c.memo_id = m.id
+       INNER JOIN memo_contents_for_read c ON c.memo_id = m.id
        WHERE m.id = ? AND m.workspace_id = ? AND (? = 1 OR m.is_deleted = 0)`
     )
     .bind(id, workspaceId, includeDeleted ? 1 : 0)
     .first<MemoDetailRow>();
+  return row ? hydrateSharedMemo(db, workspaceId, id, row) : null;
+};
+
+// Form and structured record tools only need the source, not the editor
+// projection. notebookId is included because the table read/write entry points
+// authorize via assertMemoAccess, which requires the owning notebook.
+export const getTableMemoSource = async (db: DatabaseAdapter, workspaceId: string, memoId: string) => {
+  const row = await db.prepare(
+    `SELECT m.title, m.tags_json, m.notebook_id AS notebookId, c.content_markdown AS contentMarkdown,
+            c.revision, c.shared_table_revision
+     FROM memos m INNER JOIN memo_contents_for_read c ON c.memo_id = m.id
+     WHERE m.id = ? AND m.workspace_id = ? AND m.is_deleted = 0`,
+  ).bind(memoId, workspaceId).first<{
+    title: string | null; tags_json: string; notebookId: string; contentMarkdown: string;
+    revision: number; shared_table_revision?: number | null;
+  }>();
+  if (!row || row.shared_table_revision == null) return row;
+  return { ...row, contentMarkdown: await readSharedMemoMarkdown(db, workspaceId, memoId, row.shared_table_revision) };
+};
+
+export const getSharedMemoWriteState = (db: DatabaseAdapter, workspaceId: string, memoId: string) => db.prepare(
+  `SELECT m.id, m.notebook_id, m.title, m.tags_json, c.revision, c.content_hash,
+          h.revision AS shared_table_revision, c.shared_table_revision AS memo_shared_revision, h.header_json, h.row_count
+   FROM ee_table_activation a JOIN ee_table_heads h ON h.migration_run_id = a.run_id
+   JOIN memos m ON m.id = h.table_id AND m.workspace_id = h.workspace_id
+   JOIN notebooks n ON n.id = m.notebook_id AND n.workspace_id = h.workspace_id
+   JOIN memo_contents c ON c.memo_id = m.id
+   WHERE a.id = 1 AND h.workspace_id = ? AND h.table_id = ? AND m.is_deleted = 0 AND n.is_deleted = 0
+     AND (c.shared_table_revision IS NOT NULL OR EXISTS (SELECT 1 FROM ee_table_marked_memos t WHERE t.memo_id = c.memo_id))`,
+).bind(workspaceId, memoId).first<{
+  id: string; notebook_id: string; title: string | null; tags_json: string; revision: number; content_hash: string;
+  shared_table_revision: number; memo_shared_revision: number | null; header_json: string; row_count: number;
+}>();
+
+export const applySharedMemoRecords = async (
+  db: DatabaseAdapter,
+  workspaceId: string,
+  current: NonNullable<Awaited<ReturnType<typeof getSharedMemoWriteState>>>,
+  header: TableDocument,
+  changes: { puts: TableRecord[]; deletes: string[] },
+  actor: AuditActor,
+  actorLabel: string,
+  related?: (receipt: TableRowReceipt) => PreparedStatementAdapter[],
+): Promise<TableRowReceipt> => {
+  const now = isoNow();
+  const nextRevision = current.revision + 1;
+  const contentHash = await sha256(JSON.stringify([current.content_hash, nextRevision, changes]));
+  const receipt = { revision: nextRevision, contentHash, updatedAt: now, tableRevision: current.shared_table_revision + 1 };
+  const stored = compactSharedMemo(header);
+  const savedRevision = {
+    ...current,
+    content_json: stored.content_json, content_markdown: stored.content_markdown, content_text: stored.content_text,
+  };
+  const keepRevision = current.memo_shared_revision == null || await shouldSnapshotMemoRevisionService(db, savedRevision, current.title, current.tags_json, contentHash, now);
+  const cas = db.prepare(
+    `INSERT INTO ee_table_assertion SELECT 0 WHERE NOT EXISTS (
+       SELECT 1 FROM memo_contents c JOIN memos m ON m.id = c.memo_id
+       JOIN notebooks n ON n.id = m.notebook_id AND n.workspace_id = m.workspace_id
+       WHERE m.id = ? AND m.workspace_id = ? AND m.notebook_id = ? AND m.is_deleted = 0 AND n.is_deleted = 0
+         AND c.revision = ? AND c.content_hash = ?)`,
+  ).bind(current.id, workspaceId, current.notebook_id, current.revision, current.content_hash);
+  try {
+    await new SharedTableStore(db).apply(workspaceId, current.id, {
+      expectedRevision: current.shared_table_revision, ...changes,
+    }, [
+      cas,
+      ...(keepRevision ? [createMemoRevisionStatementService(db, savedRevision, actorLabel, now)] : []),
+      db.prepare(`UPDATE memo_contents SET content_json = ?, content_markdown = ?, content_text = ?,
+        content_hash = ?, revision = ?, shared_table_revision = ?, updated_at = ? WHERE memo_id = ?`)
+        .bind(stored.content_json, stored.content_markdown, stored.content_text, contentHash,
+          nextRevision, current.shared_table_revision + 1, now, current.id),
+      db.prepare(`UPDATE memos SET updated_by = ?, updated_at = ? WHERE id = ? AND workspace_id = ?`)
+        .bind(actorLabel, now, current.id, workspaceId),
+      ...(related?.(receipt) ?? []),
+      upsertMemoSearchDocumentStatement(db, current.id, current.title ?? "", stored.content_text, parseJsonArray(current.tags_json).join(" ")),
+      auditStatement(db, actor.actorType, actor.actorId, "memo.update", "memo", current.id, { revision: nextRevision }),
+    ]);
+  } catch (error) {
+    if (error instanceof AppError) throw error;
+    const latest = await getSharedMemoWriteState(db, workspaceId, current.id);
+    if (!latest || latest.revision !== current.revision || latest.notebook_id !== current.notebook_id) {
+      throw new AppError("revision_conflict", "The table changed before the records could be saved", 409);
+    }
+    throw error;
+  }
+  return receipt;
+};
 
 export const getMemoDetail = async (db: DatabaseAdapter, workspaceId: string, id: string, includeDeleted = false): Promise<MemoDetail | null> => {
   const row = await getMemoDetailRow(db, workspaceId, id, includeDeleted);
@@ -372,7 +583,15 @@ export const getMemoDetail = async (db: DatabaseAdapter, workspaceId: string, id
 };
 
 export const createMemoEditSession = async (c: AppContext, memoId: string): Promise<MemoEditSession | null> => {
-  const current = await getMemoDetailRow(c.env.storage.db, getWorkspaceId(c), memoId);
+  const current = await c.env.storage.db.prepare(
+    `SELECT mc.revision, mc.content_hash, EXISTS (
+       SELECT 1 FROM ee_table_activation a JOIN ee_table_heads h ON h.migration_run_id = a.run_id
+       WHERE a.id = 1 AND h.workspace_id = m.workspace_id AND h.table_id = m.id
+         AND (mc.shared_table_revision IS NOT NULL OR EXISTS (SELECT 1 FROM ee_table_marked_memos t WHERE t.memo_id = mc.memo_id))
+     ) AS shared_table
+     FROM memo_contents mc JOIN memos m ON m.id = mc.memo_id
+     WHERE m.id = ? AND m.workspace_id = ? AND m.is_deleted = 0`,
+  ).bind(memoId, getWorkspaceId(c)).first<{ revision: number; content_hash: string; shared_table: number }>();
   if (!current) return null;
 
   const actor = getAuditActor(c);
@@ -406,6 +625,7 @@ export const createMemoEditSession = async (c: AppContext, memoId: string): Prom
       baseRevision: existing.base_revision,
       baseContentHash: existing.base_content_hash,
       expiresAt: existing.expires_at,
+      ...(current.shared_table ? { sharedTable: true } : {}),
     };
   }
 
@@ -414,6 +634,7 @@ export const createMemoEditSession = async (c: AppContext, memoId: string): Prom
     memoId,
     baseRevision: current.revision,
     baseContentHash: current.content_hash,
+    ...(current.shared_table ? { sharedTable: true } : {}),
     expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60_000).toISOString(),
   };
 
@@ -455,14 +676,15 @@ export const deleteMemosRecord = async (
   }
 
   const placeholders = uniqueMemoIds.map(() => "?").join(", ");
+  const memoIdsJson = JSON.stringify(uniqueMemoIds);
   const expectedDeletedState = permanent ? 1 : 0;
   const rows = await db
     .prepare(
       `SELECT id
        FROM memos
-       WHERE workspace_id = ? AND is_deleted = ? AND id IN (${placeholders})`
+       WHERE workspace_id = ? AND is_deleted = ? AND id IN (SELECT value FROM json_each(?))`
     )
-    .bind(workspaceId, expectedDeletedState, ...uniqueMemoIds)
+    .bind(workspaceId, expectedDeletedState, memoIdsJson)
     .all<{ id: string }>();
 
   if (rows.results.length !== uniqueMemoIds.length) {
@@ -491,9 +713,12 @@ export const deleteMemosRecord = async (
     }
 
     statements.push(
+      ...await dropSavedIndexesForMemos(db, `m.workspace_id = ? AND m.is_deleted = 1 AND m.id IN (${placeholders})`, [workspaceId, ...uniqueMemoIds]),
       db.prepare(`DELETE FROM resources WHERE memo_id IN (${placeholders})`).bind(...uniqueMemoIds),
       db.prepare(`DELETE FROM memo_revisions WHERE memo_id IN (${placeholders})`).bind(...uniqueMemoIds),
       db.prepare(`DELETE FROM memo_contents WHERE memo_id IN (${placeholders})`).bind(...uniqueMemoIds),
+      // Fork: a trashed note keeps its share row, so the hard delete has to drop
+      // it rather than lean on the FK cascade (which needs foreign_keys = ON).
       db.prepare(`DELETE FROM memo_shares WHERE workspace_id = ? AND memo_id IN (${placeholders})`).bind(workspaceId, ...uniqueMemoIds),
       db.prepare(`DELETE FROM memos WHERE workspace_id = ? AND is_deleted = 1 AND id IN (${placeholders})`).bind(workspaceId, ...uniqueMemoIds)
     );
@@ -502,25 +727,10 @@ export const deleteMemosRecord = async (
       statements.push(auditStatement(db, actor.actorType, actor.actorId, "memo.delete_permanent", "memo", memoId, {}));
     }
   } else {
-    // The share row stays: restoring from trash brings the same link back, and
-    // every public share route already hides notes with is_deleted = 1.
-    statements.push(
-      db
-        .prepare(
-          `UPDATE memos
-           SET is_deleted = 1, deleted_at = ?, updated_at = ?
-           WHERE workspace_id = ? AND is_deleted = 0 AND id IN (${placeholders})`
-        )
-        .bind(now, now, workspaceId, ...uniqueMemoIds),
-      db
-        .prepare(
-          `UPDATE resources
-           SET is_deleted = 1, deleted_at = ?, updated_at = ?
-           WHERE is_deleted = 0 AND memo_id IN (${placeholders})`
-        )
-        .bind(now, now, ...uniqueMemoIds),
-      deleteMemoSearchDocumentsStatement(db, uniqueMemoIds)
-    );
+    statements.push(...softDeleteMemoStatements(db, workspaceId, now,
+      `SELECT id FROM memos WHERE id IN (SELECT value FROM json_each(?)) AND workspace_id = ? AND is_deleted = 0`,
+      [memoIdsJson, workspaceId],
+    ));
 
     for (const memoId of uniqueMemoIds) {
       statements.push(auditStatement(db, actor.actorType, actor.actorId, "memo.delete", "memo", memoId, {}));
@@ -713,10 +923,12 @@ export const emptyTrashMemosRecord = async (
   }
 
   await db.batch([
+    ...await dropSavedIndexesForMemos(db, `m.workspace_id = ? AND m.is_deleted = 1`, [workspaceId]),
     db.prepare(`UPDATE resources SET original_memo_id = NULL WHERE original_memo_id IN (SELECT id FROM memos WHERE workspace_id = ? AND is_deleted = 1)`).bind(workspaceId),
     db.prepare(`DELETE FROM resources WHERE memo_id IN (SELECT id FROM memos WHERE workspace_id = ? AND is_deleted = 1)`).bind(workspaceId),
     db.prepare(`DELETE FROM memo_revisions WHERE memo_id IN (SELECT id FROM memos WHERE workspace_id = ? AND is_deleted = 1)`).bind(workspaceId),
     db.prepare(`DELETE FROM memo_contents WHERE memo_id IN (SELECT id FROM memos WHERE workspace_id = ? AND is_deleted = 1)`).bind(workspaceId),
+    // Fork: trashed notes kept their share rows; emptying the trash drops them.
     db.prepare(`DELETE FROM memo_shares WHERE workspace_id = ? AND memo_id IN (SELECT id FROM memos WHERE workspace_id = ? AND is_deleted = 1)`).bind(workspaceId, workspaceId),
     db.prepare(`DELETE FROM memos WHERE workspace_id = ? AND is_deleted = 1`).bind(workspaceId),
     auditStatement(db, actor.actorType, actor.actorId, "memo.trash_empty", "trash", "memos", { deleted }),
@@ -787,7 +999,7 @@ export const moveMemosRecord = async (
   actor: AuditActor,
   actorLabel: string,
 ) => {
-  if (!(await getNotebook(db, workspaceId, notebookId))) {
+  if (!(await notebookExists(db, workspaceId, notebookId))) {
     throw new AppError("not_found", "Target notebook not found", 404);
   }
   return moveMemosToNotebook(db, workspaceId, memoIds, notebookId, actor, actorLabel);
@@ -812,10 +1024,10 @@ export const mergeMemosRecord = async (
     .prepare(
       `SELECT m.id, m.notebook_id, m.title, m.excerpt, m.tags_json, m.is_pinned,
               m.is_archived, m.is_deleted, m.created_at, m.updated_at, m.deleted_at, c.revision,
-              c.content_json, c.content_markdown, c.content_text, c.content_hash,
+              c.content_json, c.content_markdown, c.content_text, c.content_hash, c.shared_table_revision,
               m.source_memo_ids, m.merge_source_count, m.merged_into_memo_id
        FROM memos m
-       INNER JOIN memo_contents c ON c.memo_id = m.id
+       INNER JOIN memo_contents_for_read c ON c.memo_id = m.id
        WHERE m.workspace_id = ? AND m.id IN (${placeholders})`
     )
     .bind(workspaceId, ...uniqueMemoIds)
@@ -852,19 +1064,18 @@ export const mergeMemosRecord = async (
     throw new AppError("missing_memos", "One or more memos cannot be merged.", 400);
   }
 
-  if (input.notebookId && !(await getNotebook(db, workspaceId, input.notebookId))) {
+  if (input.notebookId && !(await notebookExists(db, workspaceId, input.notebookId))) {
     throw new AppError("not_found", "Target notebook not found", 404);
   }
 
-  const ordered = uniqueMemoIds
-    .map((memoId) => rows.results.find((row) => row.id === memoId))
-    .filter((row): row is MemoDetailRow => Boolean(row));
+  const byId = new Map((await hydrateSharedMemoRows(db, workspaceId, activeRows)).map((row) => [row.id, row]));
+  const ordered = uniqueMemoIds.map((memoId) => byId.get(memoId)!);
   const notebookId = input.notebookId ?? ordered[0].notebook_id;
   const title = resolveMergedMemoTitle(input.title, ordered);
   const sourceDocs = ordered.map((memo) => {
     const contentJson = parseDoc(memo.content_json);
     const doc = resolveMemoContentDoc(contentJson, memo.content_markdown);
-    if (!docToText(doc).trim() && memo.content_text.trim()) {
+    if (!docToText(doc).trim() && memo.content_text.trim() && !getImageOnlyDocumentImages(doc)) {
       throw new AppError("merge_content_unavailable", "One or more memo bodies could not be recovered safely.", 409);
     }
     return doc;
@@ -942,13 +1153,32 @@ export const mergeMemosRecord = async (
   return memo;
 };
 
-export const createMemoRecord = async (
+// The activation guard aborts the entire legacy transaction. Re-plan it once
+// against shared storage, retaining the original edit-session preconditions.
+const retryAtTableCutover = <Args extends unknown[], T>(write: (...args: Args) => Promise<T>) =>
+  async (...args: Args): Promise<T> => {
+    try { return await write(...args); }
+    catch (error) {
+      if (!(error instanceof AppError && error.code === "table_migration_in_progress") && !isTableMigrationPausedError(error)) throw error;
+      return write(...args);
+    }
+  };
+
+export const createMemoRecord = retryAtTableCutover(async (
   db: DatabaseAdapter,
   workspaceId: string,
   input: { notebookId: string; title?: string; contentJson?: unknown; contentMarkdown?: string; tags?: string[]; createdAt?: string; updatedAt?: string },
   actor: { actorType: "user" | "agent"; actorId: string | null },
-  actorLabel: string
+  actorLabel: string,
+  /** Statements committed in the same batch as the new memo. */
+  after?: (memoId: string) => PreparedStatementAdapter[],
 ): Promise<MemoDetail> => {
+  // Reject a missing notebook before the batch. The memo insert is a SELECT
+  // from notebooks, so a bad id used to write orphan content and then fail
+  // the read-back as a generic 500.
+  if (!(await notebookExists(db, workspaceId, input.notebookId))) {
+    throw new AppError("not_found", "Notebook not found", 404);
+  }
   const tags = normalizeTags(input.tags);
   const contentMarkdown = input.contentMarkdown ?? "";
   const contentJson = input.contentJson && typeof input.contentJson === "object"
@@ -959,6 +1189,14 @@ export const createMemoRecord = async (
   const excerpt = createExcerpt(contentText);
   const contentHash = await sha256(contentMarkdown + JSON.stringify(contentJson));
   const id = createId("memo");
+  const table = parseTableDocument(contentMarkdown);
+  const activeTable = table ? await readActiveTableStorage(db, workspaceId, id) : null;
+  const stored = table && activeTable ? compactSharedMemo(table) : {
+    content_json: JSON.stringify(contentJson), content_markdown: contentMarkdown, content_text: contentText,
+  };
+  const initialTable = table && activeTable
+    ? new SharedTableStore(db).planMemoInitialization(workspaceId, id, table, activeTable.run_id)
+    : [];
   const now = isoNow();
   const createdAt = input.createdAt ?? now;
   const updatedAt = input.updatedAt ?? now;
@@ -974,14 +1212,16 @@ export const createMemoRecord = async (
     db
       .prepare(
         `INSERT INTO memo_contents (
-          memo_id, content_json, content_markdown, content_text, content_hash, revision, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 0, ?, ?)`
+          memo_id, content_json, content_markdown, content_text, content_hash, revision, shared_table_revision, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)`
       )
-      .bind(id, JSON.stringify(contentJson), contentMarkdown, contentText, contentHash, createdAt, updatedAt),
-    upsertMemoSearchDocumentStatement(db, id, title, contentText, tags.join(" ")),
+      .bind(id, stored.content_json, stored.content_markdown, stored.content_text, contentHash, activeTable ? 1 : null, createdAt, updatedAt),
+    ...initialTable,
+    upsertMemoSearchDocumentStatement(db, id, title, stored.content_text, tags.join(" ")),
     auditStatement(db, actor.actorType, actor.actorId, "memo.create", "memo", id, {
       notebookId: input.notebookId,
     }),
+    ...(after?.(id) ?? []),
   ]);
 
   const memo = await getMemoDetail(db, workspaceId, id);
@@ -991,7 +1231,7 @@ export const createMemoRecord = async (
   }
 
   return memo;
-};
+});
 
 const normalizeImportSource = (value: string) => {
   const source = value.trim().toLocaleLowerCase("en-US");
@@ -1061,6 +1301,7 @@ const getMemoImportSource = async (db: DatabaseAdapter, workspaceId: string, sou
 
 const discardUnlinkedImportedMemo = async (db: DatabaseAdapter, workspaceId: string, memoId: string) => {
   await db.batch([
+    ...await dropSavedIndexesForMemos(db, "m.id = ? AND m.workspace_id = ?", [memoId, workspaceId]),
     db.prepare(`DELETE FROM memo_revisions WHERE memo_id = ?`).bind(memoId),
     db.prepare(`DELETE FROM memo_contents WHERE memo_id = ?`).bind(memoId),
     db.prepare(`DELETE FROM memos WHERE id = ? AND workspace_id = ?`).bind(memoId, workspaceId),
@@ -1077,16 +1318,44 @@ export const importMemosRecord = async (
     dryRun: boolean;
     actor: { actorType: "user" | "agent"; actorId: string | null };
     actorLabel: string;
+    notebookAccess?: NotebookAccess;
   },
 ) => {
   const source = normalizeImportSource(input.source);
   if (!Array.isArray(input.items) || input.items.length === 0 || input.items.length > 25) {
     throw new AppError("invalid_import_items", "items must contain between 1 and 25 memos", 400);
   }
-  const notebook = await getNotebook(db, workspaceId, input.notebookId);
-  if (!notebook) {
+  if (!(await notebookExists(db, workspaceId, input.notebookId))) {
     throw new AppError("not_found", "Import destination notebook not found in the authenticated user's workspace.", 404);
   }
+  if (input.notebookAccess?.restricted) {
+    assertNotebookAccess(input.notebookAccess, "write", input.notebookId, "import memos");
+  }
+
+  // A deduplicated memo outside the token's readable notebooks must not leak
+  // its body (or even its existence) through the skip result.
+  const dedupResult = async (
+    index: number,
+    externalId: string | null,
+    memoId: string,
+    sourceUpdatedAt: string | null,
+  ): Promise<Record<string, unknown>> => {
+    const memo = await getMemoDetail(db, workspaceId, memoId, true);
+    if (memo && input.notebookAccess?.restricted) {
+      const denied = !input.notebookAccess.readableNotebookIds.includes(memo.notebookId);
+      if (denied) {
+        return { index, externalId, status: "skipped", reason: "notebook_access_denied" };
+      }
+    }
+    return {
+      index,
+      externalId,
+      status: "skipped",
+      reason: "already_imported",
+      memo,
+      sourceUpdatedAt,
+    };
+  };
 
   const results: Array<Record<string, unknown>> = [];
 
@@ -1099,14 +1368,7 @@ export const importMemosRecord = async (
       externalId = item.externalId;
       const existing = await getMemoImportSource(db, workspaceId, source, externalId);
       if (existing) {
-        results.push({
-          index,
-          externalId,
-          status: "skipped",
-          reason: "already_imported",
-          memo: await getMemoDetail(db, workspaceId, existing.memo_id, true),
-          sourceUpdatedAt: existing.source_updated_at,
-        });
+        results.push(await dedupResult(index, externalId, existing.memo_id, existing.source_updated_at));
         continue;
       }
 
@@ -1116,7 +1378,7 @@ export const importMemosRecord = async (
       }
 
       const memo = await createMemoRecord(db, workspaceId, {
-        notebookId: notebook.id,
+        notebookId: input.notebookId,
         title: item.title,
         contentMarkdown: item.contentMarkdown,
         tags: item.tags,
@@ -1134,7 +1396,7 @@ export const importMemosRecord = async (
         auditStatement(db, input.actor.actorType, input.actor.actorId, "memo.import", "memo", memo.id, {
           source,
           externalId,
-          notebookId: notebook.id,
+          notebookId: input.notebookId,
         }),
       ]);
       results.push({ index, externalId, status: "created", memo });
@@ -1143,14 +1405,7 @@ export const importMemosRecord = async (
         await discardUnlinkedImportedMemo(db, workspaceId, createdMemoId);
         const winner = externalId ? await getMemoImportSource(db, workspaceId, source, externalId) : null;
         if (winner) {
-          results.push({
-            index,
-            externalId,
-            status: "skipped",
-            reason: "already_imported",
-            memo: await getMemoDetail(db, workspaceId, winner.memo_id, true),
-            sourceUpdatedAt: winner.source_updated_at,
-          });
+          results.push(await dedupResult(index, externalId, winner.memo_id, winner.source_updated_at));
           continue;
         }
       }
@@ -1168,7 +1423,7 @@ export const importMemosRecord = async (
   return {
     dryRun: input.dryRun,
     source,
-    notebookId: notebook.id,
+    notebookId: input.notebookId,
     total: results.length,
     created: count("created"),
     skipped: count("skipped"),
@@ -1178,7 +1433,13 @@ export const importMemosRecord = async (
   };
 };
 
-export const updateMemoRecord = async (
+export type ReleasedTableResource = {
+  id: string;
+  objectKey: string;
+  storageConfigId: string;
+};
+
+export const updateMemoRecord = retryAtTableCutover(async (
   db: DatabaseAdapter,
   workspaceId: string,
   id: string,
@@ -1188,7 +1449,7 @@ export const updateMemoRecord = async (
   requireEditSession = false,
   commit?: MemoMutationCommit,
 ): Promise<
-  | { memo: MemoDetail; error?: never; message?: never; status?: never; details?: never }
+  | { memo: MemoDetail; releasedResources?: ReleasedTableResource[]; error?: never; message?: never; status?: never; details?: never }
   | { error: string; message: string; status?: number; details?: Record<string, unknown> }
 > => {
   const current = await getMemoDetailRow(db, workspaceId, id);
@@ -1330,14 +1591,62 @@ export const updateMemoRecord = async (
     isSuspiciousMemoOverwrite(current.title, current.content_text, title, contentText)
   ) {
     return {
-      error: "suspicious_memo_overwrite",
-      message: "Save blocked because the title changed while most of the note content disappeared.",
+      error: SUSPICIOUS_MEMO_OVERWRITE_ERROR,
+      message: SUSPICIOUS_MEMO_OVERWRITE_MESSAGE,
     };
   }
   const tags = input.tags === undefined ? parseJsonArray(current.tags_json) : normalizeTags(input.tags);
   const excerpt = createExcerpt(contentText);
   const notebookId = input.notebookId ?? current.notebook_id;
-  const contentHash = await sha256(contentMarkdown + JSON.stringify(contentJson));
+  if (hasPosterDocumentMarker(current.content_markdown) && !parsePosterDocument(contentMarkdown)) {
+    return { error: "poster_update_required", message: "Poster source must be edited on a supported client.", status: 409 };
+  }
+  if (hasPosterDocumentMarker(contentMarkdown) && !parsePosterDocument(contentMarkdown)) {
+    return { error: "invalid_poster", message: "Invalid poster source.", status: 400 };
+  }
+  if (hasWhiteboardDocumentMarker(current.content_markdown) && !parseWhiteboardDocument(contentMarkdown)) {
+    return { error: "whiteboard_update_required", message: "Whiteboard source must be edited on a supported client.", status: 409 };
+  }
+  if (hasWhiteboardDocumentMarker(contentMarkdown) && !parseWhiteboardDocument(contentMarkdown)) {
+    return { error: "invalid_whiteboard", message: "Invalid whiteboard source.", status: 400 };
+  }
+  const currentTable = parseTableDocument(current.content_markdown);
+  const nextTable = parseTableDocument(contentMarkdown);
+  if (!commit?.restoreRevision && currentTable && !nextTable) {
+    return {
+      error: "table_update_required",
+      message: "Structured table content must stay a structured table.",
+      status: 409,
+    };
+  }
+  if (!commit?.restoreRevision && currentTable?.schemaVersion === TABLE_VIEW_SCHEMA_VERSION && nextTable && nextTable.schemaVersion !== TABLE_VIEW_SCHEMA_VERSION) {
+    return {
+      error: "content_conflict",
+      message: "This table uses named views. Update your client and reload the table before saving.",
+      status: 409,
+    };
+  }
+  const activeTable = hasDocumentUpdate && nextTable ? await readActiveTableStorage(db, workspaceId, id) : null;
+  // Shared revisions can still reference a removed attachment after the current row changes.
+  const removedAttachmentIds = !activeTable && current.shared_table_revision == null && currentTable && nextTable
+    ? [...listTableAttachmentResourceIds(currentTable)].filter((resourceId) => !listTableAttachmentResourceIds(nextTable).has(resourceId))
+    : [];
+  const releasedResources = removedAttachmentIds.length
+    ? await db.prepare(
+      `SELECT id, object_key, storage_config_id
+       FROM resources
+       WHERE memo_id = ? AND is_deleted = 0 AND id IN (${removedAttachmentIds.map(() => "?").join(", ")})`,
+    ).bind(id, ...removedAttachmentIds).all<ReleasedTableResource & { object_key: string; storage_config_id: string }>()
+    : { results: [] };
+  const releasedResourceRows = (releasedResources.results ?? []).map((row) => ({
+    id: row.id,
+    objectKey: row.object_key,
+    storageConfigId: row.storage_config_id,
+  }));
+  const releaseResourceStatements = releasedResourceRows.map((resource) => db.prepare(
+    `UPDATE resources SET is_deleted = 1, deleted_at = ?, updated_at = ? WHERE id = ? AND memo_id = ? AND is_deleted = 0`,
+  ).bind(updatedAt, updatedAt, resource.id, id));
+  const contentHash = hasDocumentUpdate ? await sha256(contentMarkdown + JSON.stringify(contentJson)) : current.content_hash;
   const unchanged =
     notebookId === current.notebook_id
     && title === normalizeMemoTitle(current.title)
@@ -1352,9 +1661,18 @@ export const updateMemoRecord = async (
     return { memo: mapMemoDetail(current) };
   }
 
+  const sharedRevision = activeTable
+    ? (activeTable.revision ?? 0) + 1
+    : nextTable ? current.shared_table_revision ?? null : null;
+  const stored = sharedRevision !== null && nextTable ? compactSharedMemo(nextTable) : {
+    content_json: JSON.stringify(contentJson), content_markdown: contentMarkdown, content_text: contentText,
+  };
   const nextRevision = current.revision + 1;
-  const revisionStatements = (await shouldSnapshotMemoRevisionService(db, current, title, JSON.stringify(tags), contentHash, updatedAt))
-    ? [createMemoRevisionStatementService(db, current, actorLabel, updatedAt)]
+  const migratedRevision = currentTable && current.stored_shared_table_revision == null ? activeTable?.revision : null;
+  const historySource = migratedRevision == null ? current : { ...current, shared_table_revision: migratedRevision };
+  const revisionStatements = (migratedRevision != null || commit?.restoreRevision ||
+    await shouldSnapshotMemoRevisionService(db, current, title, JSON.stringify(tags), contentHash, updatedAt))
+    ? [createMemoRevisionStatementService(db, historySource, actorLabel, updatedAt)]
     : [];
   const editSessionStatements = editSession
     ? [
@@ -1385,9 +1703,10 @@ export const updateMemoRecord = async (
         ]
       : [];
 
-  await db.batch([
+  const statements = [
     ...(commit?.before ?? []),
     ...revisionStatements,
+    ...releaseResourceStatements,
     db
       .prepare(
         `UPDATE memos
@@ -1400,28 +1719,70 @@ export const updateMemoRecord = async (
       .prepare(
         `UPDATE memo_contents
          SET content_json = ?, content_markdown = ?, content_text = ?, content_hash = ?,
-             revision = ?, updated_at = ?, created_at = COALESCE(?, created_at)
+             revision = ?, shared_table_revision = ?, updated_at = ?, created_at = COALESCE(?, created_at)
          WHERE memo_id = ?`
       )
-      .bind(JSON.stringify(contentJson), contentMarkdown, contentText, contentHash, nextRevision, updatedAt, input.createdAt ?? null, id),
-    upsertMemoSearchDocumentStatement(db, id, title, contentText, tags.join(" ")),
+      .bind(stored.content_json, stored.content_markdown, stored.content_text, contentHash, nextRevision, sharedRevision, updatedAt, input.createdAt ?? null, id),
+    upsertMemoSearchDocumentStatement(db, id, title, stored.content_text, tags.join(" ")),
     ...editSessionStatements,
-    auditStatement(db, actor.actorType, actor.actorId, "memo.update", "memo", id, {
+    auditStatement(db, actor.actorType, actor.actorId, commit?.restoreRevision ? "memo.revision_restore" : "memo.update", "memo", id, {
+      ...(commit?.restoreRevision ? { revisionId: commit.restoreRevision.id, restoredRevision: commit.restoreRevision.revision } : {}),
       revision: nextRevision,
       learning: { version: 1, workspaceId, fromNotebookId: current.notebook_id, toNotebookId: notebookId,
         beforeTags: JSON.parse(current.tags_json), afterTags: tags },
     }),
     ...(commit?.after(id) ?? []),
-  ]);
+  ];
+  const guardedTableMutation = sharedRevision !== null || current.shared_table_revision != null || !!currentTable || !!nextTable;
+  if (guardedTableMutation) {
+    statements.unshift(db.prepare(
+      `INSERT INTO ee_table_assertion SELECT 0 WHERE NOT EXISTS (
+        SELECT 1 FROM memos m JOIN memo_contents c ON c.memo_id = m.id
+        JOIN notebooks n ON n.id = ? AND n.workspace_id = m.workspace_id AND n.is_deleted = 0
+        WHERE m.id = ? AND m.workspace_id = ? AND m.is_deleted = 0 AND c.revision = ? AND c.content_hash = ?)`,
+    ).bind(notebookId, id, workspaceId, current.revision, current.content_hash));
+  }
+  try {
+    if (activeTable && nextTable && activeTable.revision !== null) {
+      await new SharedTableStore(db).saveMemoDocument(workspaceId, id, activeTable.revision, currentTable, nextTable, statements);
+    } else {
+      const initialization = activeTable && nextTable
+        ? new SharedTableStore(db).planMemoInitialization(workspaceId, id, nextTable, activeTable.run_id)
+        : [];
+      await db.batch([...statements, ...initialization]);
+    }
+  } catch (error) {
+    if (error instanceof AppError && error.code === "revision_conflict") {
+      return { error: error.code, message: error.message, status: error.status };
+    }
+    if (guardedTableMutation) {
+      const latest = await db.prepare(`SELECT revision FROM memo_contents WHERE memo_id = ?`).bind(id).first<number>("revision");
+      if (latest !== current.revision) return { error: "revision_conflict", message: "Memo was updated elsewhere. Reload before saving.", status: 409 };
+    }
+    // The backfill can publish revision 1 after this save planned to insert it.
+    // Re-plan against that revision with the original memo preconditions.
+    if (activeTable?.revision === null && (await readActiveTableStorage(db, workspaceId, id))?.revision != null)
+      throw new AppError("table_migration_in_progress", "Shared records became active during this save", 409);
+    throw error;
+  }
 
+  if (sharedRevision !== null) {
+    return { memo: mapMemoDetail({
+      ...current,
+      title, notebook_id: notebookId, tags_json: JSON.stringify(tags), excerpt, is_pinned: Number(isPinned),
+      content_text: contentText, content_json: JSON.stringify(contentJson), content_markdown: contentMarkdown,
+      content_hash: contentHash, revision: nextRevision, shared_table_revision: sharedRevision,
+      updated_at: updatedAt, created_at: input.createdAt ?? current.created_at,
+    }), releasedResources: releasedResourceRows };
+  }
   const memo = await getMemoDetail(db, workspaceId, id);
 
   if (!memo) {
     return { error: "not_found", message: "Memo not found after update" };
   }
 
-  return { memo };
-};
+  return { memo, releasedResources: releasedResourceRows };
+});
 
 const parseDoc = (json: string): TiptapDoc => {
   try {

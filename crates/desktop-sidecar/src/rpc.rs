@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::catalog::{
     cache_resource, cache_template, create_notebook, create_template, delete_cached_resource,
     delete_notebook, delete_template, list_notebooks, list_resources, list_tags, list_templates,
-    restore_notebook, rewrite_tag, update_notebook, update_template,
+    resource_integrity, restore_notebook, rewrite_tag, update_notebook, update_template,
 };
 use crate::database::{backup_database, list_backups, restore_database};
 use crate::memo::{
@@ -18,8 +18,8 @@ use crate::memo::{
 };
 use crate::sync::{
     apply_sync_changes, prepare_sync_bootstrap, sync_outbox_ack, sync_outbox_discard,
-    sync_outbox_fail, sync_outbox_list, sync_outbox_recover_memo_update, sync_outbox_retry,
-    sync_status, SYNC_BOOTSTRAP_RESET_KEY,
+    sync_outbox_fail, sync_outbox_list, sync_outbox_recover_memo_update,
+    sync_outbox_remember_table, sync_outbox_retry, sync_status, SYNC_BOOTSTRAP_RESET_KEY,
 };
 use crate::{bool_param, set_meta, string_param};
 
@@ -64,6 +64,7 @@ pub(crate) fn handle(
         "sync.status" => sync_status(database),
         "sync.bootstrap.prepare" => prepare_sync_bootstrap(database, &request.params),
         "sync.outbox.list" => sync_outbox_list(database, &request.params),
+        "sync.outbox.rememberTable" => sync_outbox_remember_table(database, &request.params),
         "sync.outbox.ack" => sync_outbox_ack(database, &request.params),
         "sync.outbox.fail" => sync_outbox_fail(database, &request.params),
         "sync.outbox.retry" => sync_outbox_retry(database, &request.params),
@@ -112,7 +113,8 @@ pub(crate) fn handle(
             .map(|notebook| json!({ "notebook": notebook })),
         "notebook.update" => update_notebook(database, &request.params)
             .map(|notebook| json!({ "notebook": notebook })),
-        "notebook.delete" => delete_notebook(database, &request.params),
+        "notebook.delete" => delete_notebook(database, &request.params, false),
+        "notebook.trash" => delete_notebook(database, &request.params, true),
         "notebook.restore" => restore_notebook(database, &request.params)
             .map(|notebook| json!({ "notebook": notebook })),
         "template.list" => list_templates(database),
@@ -123,6 +125,7 @@ pub(crate) fn handle(
             .map(|template| json!({ "template": template })),
         "template.delete" => delete_template(database, &request.params),
         "resource.list" => list_resources(database, &request.params),
+        "resource.integrity" => resource_integrity(database, &request.params),
         "resource.cache" => cache_resource(database, &request.params),
         "resource.delete" => delete_cached_resource(database, &request.params),
         "tag.list" => list_tags(database),
@@ -145,6 +148,16 @@ pub(crate) fn handle(
         }
         "memo.create" => create_memo(database, &request.params).map(|memo| json!({ "memo": memo })),
         "memo.update" => update_memo(database, &request.params).map(|memo| json!({ "memo": memo })),
+        "memo.updateGuarded" => {
+            if !request
+                .params
+                .get("expectedLocalSnapshot")
+                .is_some_and(Value::is_object)
+            {
+                return Err("A local snapshot is required for guarded note edits".to_owned());
+            }
+            update_memo(database, &request.params).map(|memo| json!({ "memo": memo }))
+        }
         "memo.delete" => delete_memo(database, &request.params),
         "memo.restore" => {
             restore_memo(database, &request.params).map(|memo| json!({ "memo": memo }))

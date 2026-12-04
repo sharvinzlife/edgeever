@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { AlertTriangle, ExternalLink, LoaderCircle, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
-import { buildGitHubFeedbackUrl, type DesktopOutboxItem, type Notebook } from "@edgeever/shared";
+import { AlertTriangle, LoaderCircle, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
+import { buildGitHubDiagnosticFeedback, getMemoSaveErrorReasonKey, type DesktopOutboxItem, type Notebook } from "@edgeever/shared";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Textarea } from "@/components/ui/textarea";
 import { AppConfirmDialog } from "@/components/dialogs/ConfirmDialogs";
+import { GitHubMark } from "@/components/GitHubRepositoryLink";
 import { getShareableWebSystemInfoItems } from "@/components/settings/SystemInfoCard";
 import { api, getConfiguredDesktopApiBaseUrl } from "@/lib/api";
+import { copyTextToClipboard } from "@/lib/clipboard";
 import {
   createDesktopSyncDiagnosticText,
   discardDesktopSyncIssue,
@@ -24,6 +27,30 @@ const isRecoverableMissingMemo = (item: DesktopOutboxItem) => item.kind === "mem
   && (item.lastErrorCode === "memo_not_found" || /memo not found/i.test(item.lastError ?? ""));
 
 const operationLabelKey = (kind: DesktopOutboxItem["kind"]) => `notebookPane.syncDetails.operations.${kind.replaceAll(".", "_")}`;
+
+const SyncReportManualField = ({ label, text }: { label: string; text: string }) => {
+  const { t } = useTranslation();
+  const [copyResult, setCopyResult] = useState<{ text: string; copied: boolean } | null>(null);
+  const copyStatus = copyResult?.text === text ? copyResult.copied : null;
+
+  return (
+    <div className="space-y-2">
+      <p className="text-sm text-muted-foreground">{t("notebookPane.syncDetails.reportPasteField", { field: label })}</p>
+      <Textarea aria-label={label} className="h-20 font-mono" readOnly value={text} />
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" variant="outline" onClick={async () => {
+          const copied = await copyTextToClipboard(text).catch(() => false);
+          setCopyResult({ text, copied });
+        }}>
+          {t("notebookPane.syncDetails.reportCopyField", { field: label })}
+        </Button>
+        <span className="text-sm text-muted-foreground" role="status">
+          {copyStatus === null ? null : t(copyStatus ? "common.copied" : "systemInfo.copyFailed")}
+        </span>
+      </div>
+    </div>
+  );
+};
 
 export const DesktopSyncIssuesDialog = ({
   notebooks,
@@ -78,26 +105,25 @@ export const DesktopSyncIssuesDialog = ({
     () => new Intl.DateTimeFormat(i18n.language, { dateStyle: "short", timeStyle: "medium" }),
     [i18n.language],
   );
-  const reportIssueUrl = useMemo(() => buildGitHubFeedbackUrl({
-    contentHeading: t("notebookPane.syncDetails.reportContentHeading"),
-    contentPrompt: t("notebookPane.syncDetails.reportContentPrompt"),
-    diagnostics: {
-      heading: t("notebookPane.syncDetails.reportDiagnosticsHeading"),
-      notice: t("notebookPane.syncDetails.reportDiagnosticsNotice"),
-      text: createDesktopSyncDiagnosticText(items, globalIssue),
-    },
-    privacyNotice: t("feedback.privacyNotice"),
+  const reportIssue = useMemo(() => buildGitHubDiagnosticFeedback({
+    diagnostics: createDesktopSyncDiagnosticText(items, globalIssue),
     systemInfo: getShareableWebSystemInfoItems(t, i18n.language, {
       clientRuntime: clientRuntimeQuery.data,
       instance: healthQuery.data?.health,
       instanceVersion: releaseQuery.data?.version,
     }),
-    systemInfoHeading: t("feedback.systemInfoHeading"),
-    systemInfoNotice: t("feedback.systemInfoNotice"),
     titlePrefix: t("notebookPane.syncDetails.reportTitlePrefix"),
   }), [clientRuntimeQuery.data, globalIssue, healthQuery.data, i18n.language, items, releaseQuery.data, t]);
   const collectingSystemInfo = clientRuntimeQuery.isFetching || healthQuery.isFetching || releaseQuery.isFetching;
   const canReportIssue = (items.length > 0 || Boolean(globalIssue)) && !collectingSystemInfo;
+  const reportIssueContent = (
+    <>
+      {collectingSystemInfo
+        ? <LoaderCircle aria-hidden="true" className="h-4 w-4 shrink-0 animate-spin" />
+        : <GitHubMark className="h-4 w-4 shrink-0" />}
+      {t("notebookPane.syncDetails.reportIssue")}
+    </>
+  );
   const formatTime = (value: string | null | undefined) => {
     if (!value) return null;
     const time = new Date(value);
@@ -201,6 +227,7 @@ export const DesktopSyncIssuesDialog = ({
               const working = workingId === item.id;
               const lastAttemptAt = formatTime(item.updatedAt);
               const nextAttemptAt = item.retryable ? formatTime(item.nextAttemptAt) : null;
+              const lastErrorReasonKey = getMemoSaveErrorReasonKey(item.lastErrorCode, item.lastError);
               return (
                 <section key={item.id} className="rounded-lg border border-amber-200 bg-amber-50/60 p-4">
                   <div className="flex items-start gap-3">
@@ -210,7 +237,7 @@ export const DesktopSyncIssuesDialog = ({
                         <span className="text-sm font-semibold text-slate-900">{t(operationLabelKey(item.kind), { defaultValue: item.kind })}</span>
                         <span className="text-xs text-slate-500">{t("notebookPane.syncDetails.attempts", { count: item.attemptCount })}</span>
                       </div>
-                      <p className="mt-1 break-words text-sm text-amber-900">{item.lastError || t("notebookPane.syncDetails.unknownError")}</p>
+                      <p className="mt-1 break-words text-sm text-amber-900">{lastErrorReasonKey ? t(lastErrorReasonKey) : item.lastError || t("notebookPane.syncDetails.unknownError")}</p>
                       {item.lastErrorCode ? <p className="mt-1 text-xs text-slate-500">{t("notebookPane.syncDetails.errorCode", { code: item.lastErrorCode })}</p> : null}
                       {lastAttemptAt ? <p className="mt-1 text-xs text-slate-500">{t("notebookPane.syncDetails.lastAttempt", { time: lastAttemptAt })}</p> : null}
                       {nextAttemptAt ? <p className="mt-1 text-xs text-slate-500">{t("notebookPane.syncDetails.nextRetry", { time: nextAttemptAt })}</p> : null}
@@ -241,21 +268,16 @@ export const DesktopSyncIssuesDialog = ({
             })}
           </div>
 
+          {canReportIssue && reportIssue.manualFields.map(({ label, text }) => (
+            <SyncReportManualField key={label} label={label} text={text} />
+          ))}
           <DialogFooter className="gap-2 sm:justify-between">
-            <Button variant="outline" disabled={!canReportIssue} asChild={canReportIssue}>
+            <Button variant="outline" className="whitespace-nowrap" disabled={!canReportIssue} asChild={canReportIssue}>
               {canReportIssue ? (
-                <a href={reportIssueUrl} target="_blank" rel="noopener noreferrer">
-                  <ExternalLink className="mr-1.5 h-4 w-4" />
-                  {t("notebookPane.syncDetails.reportIssue")}
+                <a href={reportIssue.url} target="_blank" rel="noopener noreferrer">
+                  {reportIssueContent}
                 </a>
-              ) : (
-                <span>
-                  {collectingSystemInfo
-                    ? <LoaderCircle className="mr-1.5 h-4 w-4 animate-spin" />
-                    : <ExternalLink className="mr-1.5 h-4 w-4" />}
-                  {t("notebookPane.syncDetails.reportIssue")}
-                </span>
-              )}
+              ) : reportIssueContent}
             </Button>
             <Button variant="outline" onClick={() => onOpenChange(false)}>{t("common.close")}</Button>
           </DialogFooter>

@@ -1,11 +1,238 @@
+@import "tailwindcss";
+@import "tw-animate-css";
 @import "highlight.js/styles/github.css";
 @import "./editor-themes/index.css";
 @import "./publish-layout.css";
+@import "./note-prose.css";
+@import "./note-prose-styles.css";
 @import "./code-highlight-dark.css";
 
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@source "../../node_modules/streamdown/dist";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme inline {
+  /* Named CJK families would claim every shared Han character and pin one region's glyphs. */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  --shadow-panel: 0 1px 2px rgb(var(--slate-900-rgb) / 0.05), 0 16px 40px rgb(var(--slate-900-rgb) / 0.07);
+  /* Tailwind 4 shifted shadow-sm and blur-sm up one step. Keep the weights this UI shipped with. */
+  --shadow-sm: 0 1px 2px 0 rgb(0 0 0 / 0.05);
+  --blur-sm: 4px;
+  --radius-lg: var(--radius);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-mobile-sheet: 10px;
+  --spacing-mobile-bottom-nav: 52px;
+  --spacing-mobile-control: 36px;
+  --spacing-mobile-fab: 52px;
+  --spacing-mobile-touch: 44px;
+  --color-background: hsl(var(--background));
+  --color-foreground: hsl(var(--foreground));
+  --color-card: hsl(var(--card));
+  --color-card-foreground: hsl(var(--card-foreground));
+  --color-popover: hsl(var(--popover));
+  --color-popover-foreground: hsl(var(--popover-foreground));
+  --color-primary: hsl(var(--primary));
+  --color-primary-foreground: hsl(var(--primary-foreground));
+  --color-secondary: hsl(var(--secondary));
+  --color-secondary-foreground: hsl(var(--secondary-foreground));
+  --color-muted: hsl(var(--muted));
+  --color-muted-foreground: hsl(var(--muted-foreground));
+  --color-accent: hsl(var(--accent));
+  --color-accent-foreground: hsl(var(--accent-foreground));
+  --color-destructive: hsl(var(--destructive));
+  --color-destructive-foreground: hsl(var(--destructive-foreground));
+  --color-border: hsl(var(--border));
+  --color-input: hsl(var(--input));
+  --color-ring: hsl(var(--ring));
+  --color-slate-50: rgb(var(--slate-50-rgb) / 1);
+  --color-slate-100: rgb(var(--slate-100-rgb) / 1);
+  --color-slate-200: rgb(var(--slate-200-rgb) / 1);
+  --color-slate-300: rgb(var(--slate-300-rgb) / 1);
+  --color-slate-400: rgb(var(--slate-400-rgb) / 1);
+  --color-slate-500: rgb(var(--slate-500-rgb) / 1);
+  --color-slate-600: rgb(var(--slate-600-rgb) / 1);
+  --color-slate-700: rgb(var(--slate-700-rgb) / 1);
+  --color-slate-800: rgb(var(--slate-800-rgb) / 1);
+  --color-slate-900: rgb(var(--slate-900-rgb) / 1);
+  --color-slate-950: rgb(var(--slate-950-rgb) / 1);
+  --color-workspace-canvas: var(--workspace-canvas);
+  --color-workspace-sidebar: var(--workspace-sidebar);
+  --color-workspace-memo-list: var(--workspace-memo-list);
+  --color-workspace-editor: var(--workspace-editor);
+  --color-workspace-selection: var(--workspace-selection);
+  --color-workspace-hover: var(--workspace-hover);
+  --color-emerald-50: rgb(var(--brand-green-50-rgb) / 1);
+  --color-emerald-100: rgb(var(--brand-green-100-rgb) / 1);
+  --color-emerald-200: rgb(var(--brand-green-200-rgb) / 1);
+  --color-emerald-300: rgb(var(--brand-green-300-rgb) / 1);
+  --color-emerald-400: rgb(var(--brand-green-400-rgb) / 1);
+  --color-emerald-500: rgb(var(--brand-green-500-rgb) / 1);
+  --color-emerald-600: rgb(var(--brand-green-600-rgb) / 1);
+  --color-emerald-700: rgb(var(--brand-green-700-rgb) / 1);
+  --color-emerald-800: rgb(var(--brand-green-800-rgb) / 1);
+  --color-emerald-900: rgb(var(--brand-green-900-rgb) / 1);
+  --color-emerald-950: rgb(var(--brand-green-950-rgb) / 1);
+  --color-amber-50: rgb(var(--amber-50-rgb) / 1);
+  --color-amber-100: rgb(var(--amber-100-rgb) / 1);
+  --color-amber-200: rgb(var(--amber-200-rgb) / 1);
+  --color-amber-300: rgb(var(--amber-300-rgb) / 1);
+  --color-amber-400: rgb(var(--amber-400-rgb) / 1);
+  --color-amber-500: rgb(var(--amber-500-rgb) / 1);
+  --color-amber-600: rgb(var(--amber-600-rgb) / 1);
+  --color-amber-700: rgb(var(--amber-700-rgb) / 1);
+  --color-amber-800: rgb(var(--amber-800-rgb) / 1);
+  --color-amber-900: rgb(var(--amber-900-rgb) / 1);
+  --color-amber-950: rgb(var(--amber-950-rgb) / 1);
+  --color-rose-50: rgb(var(--rose-50-rgb) / 1);
+  --color-rose-100: rgb(var(--rose-100-rgb) / 1);
+  --color-rose-200: rgb(var(--rose-200-rgb) / 1);
+  --color-rose-400: rgb(var(--rose-400-rgb) / 1);
+  --color-rose-500: rgb(var(--rose-500-rgb) / 1);
+  --color-rose-600: rgb(var(--rose-600-rgb) / 1);
+  --color-rose-700: rgb(var(--rose-700-rgb) / 1);
+  --color-rose-800: rgb(var(--rose-800-rgb) / 1);
+  --color-rose-950: rgb(var(--rose-950-rgb) / 1);
+  --color-red-50: rgb(var(--rose-50-rgb) / 1);
+  --color-red-100: rgb(var(--rose-100-rgb) / 1);
+  --color-red-600: rgb(var(--rose-600-rgb) / 1);
+  --color-red-700: rgb(var(--rose-700-rgb) / 1);
+  --color-blue-600: rgb(var(--blue-600-rgb) / 1);
+  --animate-accordion-down: accordion-down 0.2s ease-out;
+  --animate-accordion-up: accordion-up 0.2s ease-out;
+}
+
+@keyframes accordion-down {
+  from { height: 0; }
+  to { height: var(--radix-accordion-content-height); }
+}
+
+@keyframes accordion-up {
+  from { height: var(--radix-accordion-content-height); }
+  to { height: 0; }
+}
+
+@layer base {
+  *, ::after, ::before, ::backdrop, ::file-selector-button {
+    border-color: var(--color-slate-200, currentColor);
+  }
+}
+
+/* v4 outline-none removes the outline entirely, and a same-named @utility is
+ * emitted before the built-in rule. This unlayered block wins and keeps the
+ * previous transparent outline, including the focus variants used in the app. */
+.outline-none,
+.focus\:outline-none:focus,
+.focus-visible\:outline-none:focus-visible {
+  outline: 2px solid transparent;
+  outline-offset: 2px;
+}
+
+/* v4 hover variants only apply on devices that can hover. These controls are
+ * otherwise unreachable on touch. */
+@media (hover: none) {
+  .edgeever-reveal-on-touch {
+    display: flex;
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+.edgeever-infographic-selected-text {
+  outline: 2px solid #3384f5;
+  outline-offset: 2px;
+}
+
+.edgeever-infographic-text-editable foreignObject:is([data-element-type="title"], [data-element-type="desc"], [data-element-type="item-label"], [data-element-type="item-desc"]) {
+  cursor: text;
+}
+
+@media (hover: hover) {
+  .edgeever-infographic-text-editable foreignObject:is([data-element-type="title"], [data-element-type="desc"], [data-element-type="item-label"], [data-element-type="item-desc"]):hover:not(.edgeever-infographic-selected-text) {
+    outline: 1px dashed #94a3b8;
+    outline-offset: 2px;
+  }
+}
+
+.edgeever-infographic-preview > svg {
+  display: block;
+  width: min(100%, 760px);
+  height: auto;
+  max-height: min(800px, calc(100dvh - 180px));
+  margin-inline: auto;
+}
+
+.edgeever-infographic-chat-response :is(p, ul, ol, blockquote, pre) {
+  margin-block: 0.35em;
+}
+
+.edgeever-infographic-chat-response :is(ul, ol) {
+  padding-inline-start: 1.25rem;
+}
+
+.edgeever-infographic-chat-response ul {
+  list-style: disc;
+}
+
+.edgeever-infographic-chat-response ol {
+  list-style: decimal;
+}
+
+.edgeever-infographic-chat-response pre {
+  overflow-x: auto;
+}
+
+.ai-sidebar-message [data-streamdown="table-wrapper"] {
+  margin-block: 0.65rem;
+  gap: 0.125rem;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background-color: transparent;
+}
+
+.ai-sidebar-message [data-streamdown="table-wrapper"] > div:has(> [data-streamdown="table"]) {
+  border-color: hsl(var(--border) / 0.65);
+  background-color: hsl(var(--card));
+}
+
+.ai-sidebar-message [data-streamdown="table-header"] {
+  background-color: hsl(var(--muted) / 0.55);
+}
+
+.ai-sidebar-message [data-streamdown="table-body"] {
+  background-color: hsl(var(--card));
+}
+
+.ai-sidebar-message [data-streamdown="table"] > *,
+.ai-sidebar-message [data-streamdown="table-body"] > * {
+  border-color: hsl(var(--border) / 0.65);
+}
+
+.ai-sidebar-message [data-streamdown="table-wrapper"] > div:first-child:not(:last-child) {
+  min-height: 1.5rem;
+}
+
+.ai-sidebar-message [data-streamdown="table-wrapper"] > div:first-child:not(:last-child) button {
+  opacity: 0.75;
+}
+
+.ai-sidebar-message [data-streamdown="table-wrapper"] > div:first-child:not(:last-child) button:is(:hover, :focus-visible) {
+  opacity: 1;
+}
+
+.ai-sidebar-message [data-streamdown="table-wrapper"] button:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
+  border-radius: 0.25rem;
+}
+
+.ai-sidebar-message [data-streamdown="table"] :is(th, td) {
+  padding: 0.3rem 0.5rem;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  white-space: normal;
+}
 
 @keyframes edgeever-token-created {
   0% {
@@ -36,46 +263,8 @@
   animation: edgeever-token-created 2.2s ease-out;
 }
 
-html[data-edgeever-environment="local"] body::after,
-html[data-edgeever-environment="demo"] body::after {
-  position: fixed;
-  right: 12px;
-  bottom: 12px;
-  z-index: 2147483647;
-  border-radius: 9999px;
-  padding: 4px 9px;
-  font: 600 10px/1.2 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  letter-spacing: 0.08em;
-  pointer-events: none;
-  box-shadow: 0 2px 8px rgb(15 23 42 / 10%);
-}
-
-html[data-edgeever-environment="local"] body::after {
-  content: "LOCAL DEV";
-  border: 1px solid rgb(16 185 129 / 45%);
-  background: rgb(236 253 245 / 94%);
-  color: rgb(4 120 87);
-}
-
-html[data-edgeever-environment="demo"] body::after {
-  content: "LOCAL DEMO";
-  border: 1px solid rgb(245 158 11 / 50%);
-  background: rgb(255 251 235 / 96%);
-  color: rgb(180 83 9);
-}
-
-html.dark[data-edgeever-environment="local"] body::after {
-  border-color: rgb(22 160 110 / 42%);
-  background: rgb(18 42 36 / 92%);
-  color: #9ee0c8;
-  box-shadow: 0 2px 8px rgb(0 0 0 / 28%);
-}
-
-html.dark[data-edgeever-environment="demo"] body::after {
-  border-color: rgb(217 119 6 / 48%);
-  background: rgb(69 26 3 / 88%);
-  color: #fde68a;
-  box-shadow: 0 2px 8px rgb(0 0 0 / 28%);
+.ProseMirror .tiptap-mathematics-render {
+  font-size: var(--editor-code-font-size, 0.875em);
 }
 
 .ProseMirror .tiptap-mathematics-render[data-type="block-math"] {
@@ -93,7 +282,7 @@ html.dark[data-edgeever-environment="demo"] body::after {
 }
 
 .ProseMirror .tiptap-mathematics-render--editable:hover {
-  background: rgb(22 160 110 / 0.08);
+  background: rgb(var(--slate-900-rgb) / 0.06);
 }
 
 .ProseMirror .inline-math-error,
@@ -130,20 +319,27 @@ html.dark[data-edgeever-environment="demo"] body::after {
     --brand-green-800-rgb: 17 83 60;
     --brand-green-900-rgb: 15 68 50;
     --brand-green-950-rgb: 7 37 28;
-    --workspace-canvas: #f8f9fa;
-    --workspace-sidebar: #f8f9fa;
-    --workspace-memo-list: #fafafa;
-    --workspace-editor: #ffffff;
-    --workspace-divider: #e9ebed;
-    --workspace-memo-divider: #edf0f2;
-    --workspace-selection: #edf0f2;
-    --tooltip-bg: #1a1f1c;
-    --tooltip-fg: #f4f7f5;
+    --workspace-canvas: #eef1f4;
+    --workspace-sidebar: #e7ebef;
+    --workspace-memo-list: #f4f6f8;
+    --workspace-editor: #f8fafb;
+    --workspace-divider: #e1e5ea;
+    --workspace-memo-divider: #e6eaee;
+    --workspace-selection: #dde3e9;
+    --workspace-hover: color-mix(in srgb, var(--workspace-sidebar) 40%, white);
+    --tooltip-bg: #ffffff;
+    --tooltip-fg: #6b726e;
+    --tooltip-border: #e1e5ea;
+    --tooltip-shadow: 0 1px 2px rgb(16 24 20 / 0.04), 0 8px 20px rgb(16 24 20 / 0.08);
     --scrollbar-thumb: rgb(115 115 115 / 0.28);
     --scrollbar-thumb-hover: rgb(115 115 115 / 0.42);
     --search-match: rgb(254 240 138 / 0.8);
     --search-match-active: rgb(251 191 36 / 0.9);
     --switch-thumb: #ffffff;
+    --switch-track-on: #525252;
+    --switch-thumb-on: #ffffff;
+    --checkbox-on: #525252;
+    --checkbox-mark: #ffffff;
     --slate-50-rgb: 250 250 250;
     --slate-100-rgb: 245 245 245;
     --slate-200-rgb: 229 229 229;
@@ -158,6 +354,9 @@ html.dark[data-edgeever-environment="demo"] body::after {
     --amber-50-rgb: 255 251 235;
     --amber-100-rgb: 254 243 199;
     --amber-200-rgb: 253 230 138;
+    --amber-300-rgb: 252 211 77;
+    --amber-400-rgb: 251 191 36;
+    --amber-500-rgb: 245 158 11;
     --amber-600-rgb: 217 119 6;
     --amber-700-rgb: 180 83 9;
     --amber-800-rgb: 146 64 14;
@@ -166,6 +365,7 @@ html.dark[data-edgeever-environment="demo"] body::after {
     --rose-50-rgb: 255 241 242;
     --rose-100-rgb: 255 228 230;
     --rose-200-rgb: 254 205 211;
+    --rose-400-rgb: 251 113 133;
     --rose-500-rgb: 244 63 94;
     --rose-600-rgb: 225 29 72;
     --rose-700-rgb: 190 18 60;
@@ -173,10 +373,11 @@ html.dark[data-edgeever-environment="demo"] body::after {
     --rose-950-rgb: 76 5 25;
     --blue-600-rgb: 37 99 235;
     --dark-surface-rgb: 255 255 255;
-    --editor-body-font-size: 0.9375rem;
-    --editor-body-line-height: 1.6;
+    --editor-body-font-size: 1rem;
+    --edgeever-system-font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, ui-sans-serif, system-ui, sans-serif;
+    --editor-body-line-height: 1.65;
     --editor-paragraph-spacing: 0.35rem;
-    --memo-content-divider-color: rgb(var(--brand-green-300-rgb));
+    --memo-content-divider-color: #1a1d21;
     --memo-content-divider-spacing: 1.5rem;
     --editor-outline-width: 300px;
     --editor-content-max-width: 880px;
@@ -187,24 +388,24 @@ html.dark[data-edgeever-environment="demo"] body::after {
     --popover: 0 0% 100%;
     --popover-foreground: 0 0% 13%;
 
-    --primary: 158 76% 36%;
-    --primary-foreground: 80 11% 96%;
+    --primary: 0 0% 9%;
+    --primary-foreground: 0 0% 100%;
 
-    --secondary: 158 32% 94%;
-    --secondary-foreground: 158 70% 25%;
+    --secondary: 0 0% 96%;
+    --secondary-foreground: 0 0% 15%;
 
     --muted: 0 0% 95%;
     --muted-foreground: 0 0% 40%;
 
-    --accent: 158 32% 94%;
-    --accent-foreground: 158 70% 25%;
+    --accent: 210 16% 89%;
+    --accent-foreground: 0 0% 7%;
 
     --destructive: 0 84.2% 60.2%;
     --destructive-foreground: 210 40% 98%;
 
     --border: 0 0% 88%;
     --input: 0 0% 88%;
-    --ring: 158 76% 36%;
+    --ring: 0 0% 15%;
 
     --radius: 0.5rem;
   }
@@ -220,53 +421,62 @@ html.dark[data-edgeever-environment="demo"] body::after {
 
 :root.dark {
   color-scheme: dark;
-  --background: 150 8% 8%;
-  --foreground: 144 9% 88%;
-  --card: 150 10% 13%;
-  --card-foreground: 144 9% 88%;
-  --popover: 150 10% 14%;
-  --popover-foreground: 144 9% 88%;
-  --primary: 160 76% 36%;
-  --primary-foreground: 150 33% 97%;
-  --secondary: 150 10% 18%;
-  --secondary-foreground: 160 35% 72%;
-  --muted: 150 8% 18%;
-  --muted-foreground: 145 8% 62%;
-  --accent: 150 10% 20%;
-  --accent-foreground: 160 40% 75%;
+  --background: 0 0% 7%;
+  --foreground: 0 0% 87%;
+  --card: 0 0% 12%;
+  --card-foreground: 0 0% 87%;
+  --popover: 0 0% 13%;
+  --popover-foreground: 0 0% 87%;
+  --primary: 0 0% 92%;
+  --primary-foreground: 0 0% 7%;
+  --secondary: 0 0% 18%;
+  --secondary-foreground: 0 0% 90%;
+  --muted: 0 0% 18%;
+  --muted-foreground: 0 0% 63%;
+  --accent: 0 0% 18%;
+  --accent-foreground: 0 0% 93%;
   --destructive: 0 72% 51%;
-  --destructive-foreground: 144 12% 96%;
-  --border: 150 10% 23%;
-  --input: 150 10% 23%;
-  --ring: 160 76% 36%;
-  --workspace-canvas: #101311;
-  --workspace-sidebar: #121612;
-  --workspace-memo-list: #151a17;
-  --workspace-editor: #191e1b;
-  --workspace-divider: #2a312d;
-  --workspace-memo-divider: #3b4540;
-  --workspace-selection: #1d3028;
-  --tooltip-bg: #252c28;
-  --tooltip-fg: #e9efeb;
-  --scrollbar-thumb: rgb(137 150 142 / 0.38);
-  --scrollbar-thumb-hover: rgb(137 150 142 / 0.55);
+  --destructive-foreground: 0 0% 96%;
+  --border: 0 0% 23%;
+  --input: 0 0% 23%;
+  --ring: 0 0% 75%;
+  --workspace-canvas: #121315;
+  --workspace-sidebar: #17181a;
+  --workspace-memo-list: #1d1e20;
+  --workspace-editor: #222325;
+  --workspace-divider: #323437;
+  --workspace-memo-divider: #383a3d;
+  --workspace-selection: #333638;
+  --workspace-hover: color-mix(in srgb, var(--workspace-sidebar) 90%, white);
+  --memo-content-divider-color: #62666b;
+  --tooltip-bg: #303234;
+  --tooltip-fg: #dedede;
+  --tooltip-border: #45474a;
+  --tooltip-shadow: 0 1px 2px rgb(0 0 0 / 0.28), 0 8px 20px rgb(0 0 0 / 0.32);
+  --scrollbar-thumb: rgb(145 145 145 / 0.38);
+  --scrollbar-thumb-hover: rgb(145 145 145 / 0.55);
   --search-match: rgb(22 160 110 / 0.32);
   --search-match-active: rgb(36 185 134 / 0.48);
-  --switch-thumb: #eef2ef;
-  --slate-50-rgb: 15 20 17;
-  --slate-100-rgb: 21 28 24;
-  --slate-200-rgb: 38 49 43;
-  --slate-300-rgb: 110 124 116;
-  --slate-400-rgb: 132 148 138;
-  --slate-500-rgb: 154 169 160;
-  --slate-600-rgb: 182 195 187;
-  --slate-700-rgb: 202 212 206;
-  --slate-800-rgb: 221 229 224;
-  --slate-900-rgb: 233 239 235;
-  --slate-950-rgb: 238 243 240;
+  --switch-thumb: #f0f0f0;
+  --switch-track-on: #e8e8e8;
+  --switch-thumb-on: #121315;
+  --checkbox-on: #e8e8e8;
+  --checkbox-mark: #121315;
+  --slate-50-rgb: 17 17 17;
+  --slate-100-rgb: 25 25 25;
+  --slate-200-rgb: 43 43 43;
+  --slate-300-rgb: 116 116 116;
+  --slate-400-rgb: 140 140 140;
+  --slate-500-rgb: 161 161 161;
+  --slate-600-rgb: 188 188 188;
+  --slate-700-rgb: 208 208 208;
+  --slate-800-rgb: 226 226 226;
+  --slate-900-rgb: 238 238 238;
+  --slate-950-rgb: 244 244 244;
   --amber-50-rgb: 69 26 3;
   --amber-100-rgb: 80 30 5;
   --amber-200-rgb: 146 64 14;
+  --amber-300-rgb: 180 83 9;
   --amber-600-rgb: 253 230 138;
   --amber-700-rgb: 253 230 138;
   --amber-800-rgb: 252 211 77;
@@ -281,7 +491,7 @@ html.dark[data-edgeever-environment="demo"] body::after {
   --rose-800-rgb: 254 205 211;
   --rose-950-rgb: 255 241 242;
   --blue-600-rgb: 147 197 253;
-  --dark-surface-rgb: 25 30 27;
+  --dark-surface-rgb: 34 35 37;
   --brand-green: #16a06e;
   --brand-green-hover: #24b986;
   --brand-green-muted: #183a31;
@@ -313,10 +523,27 @@ body,
 /* Public share pages are standalone and must scroll the document. */
 html:has(.edgeever-public-share),
 html:has(.edgeever-public-share) body,
-html:has(.edgeever-public-share) #root {
+html:has(.edgeever-public-share) #root,
+html:has([data-site-theme]),
+html:has([data-site-theme]) body,
+html:has([data-site-theme]) #root {
   height: auto;
   min-height: 100%;
   overflow: auto;
+}
+
+/* The document scrolls; non-scrolling wrappers must not capture sticky rails. */
+html:has(.edgeever-public-share) body,
+html:has(.edgeever-public-share) #root {
+  overflow: visible;
+}
+
+html:has(.edgeever-public-share) body.yarl__no_scroll {
+  overflow: hidden;
+}
+
+[data-public-share-scroll] {
+  min-height: max(100dvh, var(--public-outline-min-height, 0px));
 }
 
 html.edgeever-mobile-native-editing,
@@ -344,72 +571,64 @@ body {
   color: inherit;
 }
 
-/* Installed theme packages only target this documented token layer. Keeping
- * the selectors here lets themes survive component refactors without gaining
- * arbitrary DOM or JavaScript access. */
+/* Installed theme packages drive the host semantic CSS variables directly via
+ * theme-runtime.ts so light/dark modes, opacity modifiers, and shadcn surfaces
+ * stay consistent without flatly overriding Tailwind utility classes. */
 html[data-edgeever-extension-theme] {
-  --radius: var(--edgeever-theme-radius, 0.5rem);
+  --edgeever-density: clamp(0.75, var(--edgeever-theme-density, 1), 1.35);
   font-family: var(--edgeever-theme-font-body, inherit);
-  font-size: var(--edgeever-theme-font-size, 100%);
+  font-size: clamp(11px, var(--edgeever-theme-font-size, 100%), 24px);
 }
 
 html[data-edgeever-extension-theme] body {
-  background: var(--edgeever-theme-background, #f8fafc);
-  color: var(--edgeever-theme-text, #0f172a);
   line-height: var(--edgeever-theme-line-height, normal);
 }
 
-html[data-edgeever-extension-theme] .bg-white,
-html[data-edgeever-extension-theme] .bg-card,
-html[data-edgeever-extension-theme] .bg-slate-50,
-html[data-edgeever-extension-theme] .bg-slate-50\/50 {
-  background-color: var(--edgeever-theme-surface, #fff);
+:root[data-edgeever-extension-theme][data-edgeever-theme-has-surface="true"] .bg-white:not(.edgeever-theme-swatch) {
+  background-color: var(--edgeever-theme-surface);
 }
 
-html[data-edgeever-extension-theme] .bg-slate-100,
-html[data-edgeever-extension-theme] .bg-slate-100\/80,
-html[data-edgeever-extension-theme] .bg-slate-200\/50 {
-  background-color: var(--edgeever-theme-surface-muted, #f1f5f9);
+:root[data-edgeever-extension-theme] .bg-emerald-500,
+:root[data-edgeever-extension-theme] .bg-emerald-600,
+:root[data-edgeever-extension-theme] .bg-emerald-700 {
+  color: var(--edgeever-theme-accent-foreground, #ffffff);
 }
 
-html[data-edgeever-extension-theme] .text-slate-700,
-html[data-edgeever-extension-theme] .text-slate-800,
-html[data-edgeever-extension-theme] .text-slate-900,
-html[data-edgeever-extension-theme] .text-slate-950 {
-  color: var(--edgeever-theme-text, #0f172a);
+:root[data-edgeever-extension-theme] .edgeever-status-success,
+:root[data-edgeever-extension-theme] [data-status="success"] {
+  color: var(--edgeever-theme-success, var(--brand-green));
 }
 
-html[data-edgeever-extension-theme] .text-slate-400,
-html[data-edgeever-extension-theme] .text-slate-500,
-html[data-edgeever-extension-theme] .text-slate-600 {
-  color: var(--edgeever-theme-text-muted, #64748b);
+:root[data-edgeever-extension-theme][data-edgeever-theme-has-density="true"] .edgeever-workspace-sidebar nav :is(a, button) {
+  padding-block: calc(0.45rem * var(--edgeever-density, 1));
 }
 
-html[data-edgeever-extension-theme] .border-slate-100,
-html[data-edgeever-extension-theme] .border-slate-200,
-html[data-edgeever-extension-theme] .border-slate-300,
-html[data-edgeever-extension-theme] .divide-slate-100 > :not([hidden]) ~ :not([hidden]),
-html[data-edgeever-extension-theme] .divide-slate-200 > :not([hidden]) ~ :not([hidden]) {
-  border-color: var(--edgeever-theme-border, #e2e8f0);
+:root[data-edgeever-extension-theme][data-edgeever-theme-has-density="true"] .edgeever-memo-divider {
+  padding-block: calc(0.75rem * var(--edgeever-density, 1));
 }
 
-html[data-edgeever-extension-theme] .bg-emerald-500,
-html[data-edgeever-extension-theme] .bg-emerald-600,
-html[data-edgeever-extension-theme] .bg-emerald-700 {
-  background-color: var(--edgeever-theme-accent, #16a06e);
-  color: var(--edgeever-theme-accent-foreground, #fff);
+:root[data-edgeever-extension-theme] code,
+:root[data-edgeever-extension-theme] pre,
+:root[data-edgeever-extension-theme] kbd {
+  font-family: var(--edgeever-theme-font-mono, var(--font-mono));
 }
 
-html[data-edgeever-extension-theme] .text-emerald-600,
-html[data-edgeever-extension-theme] .text-emerald-700,
-html[data-edgeever-extension-theme] .text-emerald-800 {
-  color: var(--edgeever-theme-accent, #16a06e);
+:root[data-edgeever-extension-theme][data-edgeever-theme-has-link="true"] .ProseMirror a:not(.edgeever-attachment-link):not(.edgeever-note-link),
+:root[data-edgeever-extension-theme][data-edgeever-theme-has-link="true"] .markdown-content a {
+  color: var(--edgeever-theme-link);
+  text-decoration-color: color-mix(in srgb, var(--edgeever-theme-link) 45%, transparent);
 }
 
-html[data-edgeever-extension-theme] code,
-html[data-edgeever-extension-theme] pre,
-html[data-edgeever-extension-theme] kbd {
-  font-family: var(--edgeever-theme-font-mono, ui-monospace, monospace);
+:root[data-edgeever-extension-theme][data-edgeever-theme-has-link="true"] .ProseMirror a:not(.edgeever-attachment-link):not(.edgeever-note-link):hover,
+:root[data-edgeever-extension-theme][data-edgeever-theme-has-link="true"] .markdown-content a:hover {
+  color: var(--edgeever-theme-link);
+  text-decoration-color: var(--edgeever-theme-link);
+}
+
+:root[data-edgeever-extension-theme][data-edgeever-theme-has-inline-code="true"] .ProseMirror :not(pre) > code,
+:root[data-edgeever-extension-theme][data-edgeever-theme-has-inline-code="true"] .markdown-content :not(pre) > code {
+  background: var(--edgeever-theme-inline-code-background, rgb(var(--slate-100-rgb)));
+  color: var(--edgeever-theme-inline-code-text, hsl(var(--foreground)));
 }
 
 ::view-transition-old(root),
@@ -427,7 +646,7 @@ html[data-edgeever-extension-theme] kbd {
 }
 
 .edgeever-workspace-grid {
-  --notebook-sidebar-width: clamp(180px, 17vw, 260px);
+  --notebook-sidebar-width: var(--notebook-sidebar-expanded-width, clamp(180px, 17vw, 260px));
 }
 
 .edgeever-workspace-grid--sidebar-collapsed {
@@ -445,6 +664,10 @@ html[data-edgeever-extension-theme] kbd {
 
 .edgeever-create-memo-split {
   container-type: inline-size;
+}
+
+.edgeever-create-memo-icon {
+  background-image: linear-gradient(135deg, #36d98e, #12c578);
 }
 
 .edgeever-create-memo-split__more-label {
@@ -466,8 +689,76 @@ html[data-edgeever-extension-theme] kbd {
   background: var(--workspace-editor);
 }
 
+.edgeever-editor-metadata-icon {
+  display: none;
+}
+
+@media (min-width: 640px) {
+  [data-metadata-density] .edgeever-editor-notebook-select,
+  [data-metadata-density] .edgeever-editor-tag-picker,
+  [data-metadata-density] .edgeever-editor-tag-trigger {
+    flex: 0 0 auto;
+    width: max-content;
+    max-width: none;
+  }
+
+  /* Priority: title, then notebook, then tags. Tags compact first. */
+  [data-metadata-density="tags"], [data-metadata-density="compact"] {
+    .edgeever-editor-tag-picker {
+      /* Keep the Smart Tag action beside the compact tag selector. */
+      width: max-content;
+      min-width: 4rem;
+      flex: 0 0 auto;
+    }
+
+    .edgeever-editor-tag-trigger {
+      width: 2rem;
+      min-width: 2rem;
+      justify-content: center;
+      gap: 0;
+      padding-inline: 0;
+    }
+
+    .edgeever-editor-tag-picker .edgeever-editor-metadata-icon {
+      display: block;
+    }
+
+    .edgeever-editor-tag-content,
+    .edgeever-editor-tag-chevron {
+      display: none;
+    }
+  }
+
+  /* On very narrow headers, compact the notebook only after the tags. */
+  [data-metadata-density="compact"] {
+    .edgeever-editor-notebook-select {
+      width: 2rem;
+      min-width: 2rem;
+      flex: 0 0 2rem;
+    }
+
+    .edgeever-editor-notebook-trigger {
+      width: 2rem;
+      min-width: 2rem;
+      justify-content: center;
+      gap: 0;
+      padding-inline: 0;
+    }
+
+    .edgeever-editor-notebook-select .edgeever-editor-metadata-icon {
+      display: block;
+    }
+
+    .edgeever-editor-notebook-label,
+    .edgeever-editor-notebook-trigger > svg:last-child {
+      display: none;
+    }
+  }
+
+}
+
 .edgeever-workspace-sidebar-footer {
-  background: color-mix(in srgb, var(--workspace-sidebar) 92%, transparent);
+  background: var(--workspace-sidebar);
 }
 
 .edgeever-workspace-selection {
@@ -482,37 +773,11 @@ html[data-edgeever-extension-theme] kbd {
   border-bottom-color: var(--workspace-memo-divider) !important;
 }
 
-html[data-edgeever-extension-theme] .edgeever-workspace-shell {
-  background: var(--edgeever-theme-background, var(--workspace-canvas));
-}
-
-html[data-edgeever-extension-theme] .edgeever-workspace-sidebar,
-html[data-edgeever-extension-theme] .edgeever-workspace-memo-list {
-  border-color: var(--edgeever-theme-border, var(--workspace-divider));
-}
-
-html[data-edgeever-extension-theme] .edgeever-workspace-sidebar {
-  background: var(--edgeever-theme-surface-muted, var(--workspace-sidebar));
-}
-
-html[data-edgeever-extension-theme] .edgeever-workspace-memo-list,
-html[data-edgeever-extension-theme] .edgeever-workspace-editor {
-  background: var(--edgeever-theme-surface, var(--workspace-editor));
-}
-
-html[data-edgeever-extension-theme] .edgeever-workspace-selection {
-  background: var(--edgeever-theme-surface-muted, var(--workspace-selection));
-}
-
-html[data-edgeever-extension-theme] .edgeever-memo-divider {
-  border-bottom-color: var(--edgeever-theme-border, var(--workspace-memo-divider)) !important;
-}
-
 @media (min-width: 1024px) {
   .edgeever-workspace-grid--editor {
     grid-template-columns:
       var(--notebook-sidebar-width)
-      clamp(240px, 23vw, var(--memo-list-width))
+      var(--memo-list-width)
       minmax(0, 1fr);
   }
 
@@ -522,10 +787,6 @@ html[data-edgeever-extension-theme] .edgeever-memo-divider {
 
   .edgeever-workspace-selection-desktop {
     background: var(--workspace-selection);
-  }
-
-  html[data-edgeever-extension-theme] .edgeever-workspace-selection-desktop {
-    background: var(--edgeever-theme-surface-muted, var(--workspace-selection));
   }
 }
 
@@ -556,7 +817,7 @@ html[data-edgeever-extension-theme] .edgeever-memo-divider {
 }
 
 :root.dark .edgeever-workspace-sidebar-footer {
-  background: color-mix(in srgb, var(--workspace-sidebar) 90%, transparent);
+  background: var(--workspace-sidebar);
 }
 
 :root.dark .edgeever-workspace-selection,
@@ -570,6 +831,28 @@ html[data-edgeever-extension-theme] .edgeever-memo-divider {
   box-shadow: inset 0 0 0 2px rgb(var(--brand-green-rgb) / 0.5);
 }
 
+.edgeever-diagram-canvas[data-diagram-kind="architecture"][data-relations-focused="true"] .x6-edge:not(.edgeever-relation-focused) {
+  opacity: 0.12;
+}
+
+.edgeever-diagram-canvas[data-diagram-kind="architecture"][data-relations-focused="true"] .x6-node:not(.edgeever-relation-focused):not(.edgeever-relation-boundary) {
+  opacity: 0.4;
+}
+
+.edgeever-diagram-canvas[data-diagram-kind="architecture"][data-relations-focused="true"] .x6-edge.edgeever-relation-focused {
+  filter: drop-shadow(0 0 3px rgb(22 160 110 / 0.22));
+}
+
+.edgeever-diagram-canvas[data-diagram-kind="architecture"][data-label-mode="focus"] .x6-edge-labels {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.edgeever-diagram-canvas[data-diagram-kind="architecture"][data-label-mode="focus"][data-relations-focused="true"] .x6-edge.edgeever-relation-focused .x6-edge-labels {
+  opacity: 1;
+  pointer-events: auto;
+}
+
 /* X6 owns the scroll extent so oversized diagrams remain reachable in both
  * directions while the editor chrome stays fixed around the viewport. */
 .edgeever-diagram-scroller {
@@ -579,10 +862,28 @@ html[data-edgeever-extension-theme] .edgeever-memo-divider {
   height: auto !important;
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
+  background-color: var(--edgeever-diagram-canvas, transparent);
+}
+
+/* The scroller sizes its paper once. When the editor column later grows
+ * (assistant sidebar closing, pane resize), keep the dotted surface covering
+ * the viewport instead of leaving the card color exposed on the right. */
+.edgeever-diagram-scroller > .x6-graph-scroller-content {
+  min-width: 100%;
+  min-height: 100%;
 }
 
 .edgeever-diagram-scroller .edgeever-diagram-canvas {
   cursor: default;
+}
+
+/* Scroller grows the paper 200ms after node changes. During a drag, nodes can
+ * cross the paper's origin while still inside the visible scroll viewport.
+ * Let the outer scroller clip them; clipping either inner layer makes nodes
+ * disappear and lose hit-testing until the delayed resize catches up. */
+.edgeever-diagram-scroller .edgeever-diagram-canvas,
+.edgeever-diagram-scroller .edgeever-diagram-canvas > .x6-graph-svg {
+  overflow: visible;
 }
 
 .edgeever-diagram-canvas[data-space-pan="active"]:not([data-architecture-placement="active"]) {
@@ -709,10 +1010,12 @@ html[data-edgeever-extension-theme] .edgeever-memo-divider {
   color: hsl(var(--foreground));
 }
 
-button,
-input,
-textarea {
-  font: inherit;
+@layer base {
+  button,
+  input,
+  textarea {
+    font: inherit;
+  }
 }
 
 .ProseMirror {
@@ -721,6 +1024,7 @@ textarea {
   margin: 0;
   color: #27272a;
   font-size: var(--editor-body-font-size);
+  letter-spacing: -0.005em;
   line-height: var(--editor-body-line-height);
   min-height: 100%;
   outline: none;
@@ -730,54 +1034,6 @@ textarea {
   word-break: break-word;
   overflow-wrap: break-word;
   font-feature-settings: "chws" 1;
-}
-
-.edgeever-block-drag-handle {
-  z-index: 20;
-  display: none;
-  width: 1.25rem;
-  height: 1.5rem;
-  align-items: center;
-  justify-content: center;
-  cursor: grab;
-  border-radius: 0.25rem;
-  color: #94a3b8;
-}
-
-.edgeever-block-drag-handle:hover {
-  background: #f1f5f9;
-  color: #16a06e;
-}
-
-.edgeever-block-drag-handle:active,
-.edgeever-block-drag-handle[data-dragging="true"] {
-  cursor: grabbing;
-}
-
-@media (min-width: 1024px) {
-  .edgeever-block-drag-handle {
-    display: flex;
-  }
-}
-
-.ProseMirror-selectednoderange {
-  border-radius: 0.25rem;
-  background: rgb(22 160 110 / 0.06);
-  outline: 2px solid rgb(22 160 110 / 0.28);
-}
-
-:root.dark .edgeever-block-drag-handle {
-  color: #64748b;
-}
-
-:root.dark .edgeever-block-drag-handle:hover {
-  background: #1e293b;
-  color: #34d399;
-}
-
-:root.dark .ProseMirror-selectednoderange {
-  background: rgb(52 211 153 / 0.1);
-  outline-color: rgb(52 211 153 / 0.35);
 }
 
 .ProseMirror [data-type="details"] {
@@ -1070,13 +1326,25 @@ textarea {
   }
 }
 
-.ProseMirror .edgeever-search-match {
+[data-site-theme="default"] .edgeever-public-share .ProseMirror {
+  padding-inline: 20px;
+}
+
+@media (min-width: 640px) {
+  [data-site-theme="default"] .edgeever-public-share .ProseMirror {
+    padding-inline: 40px;
+  }
+}
+
+.ProseMirror .edgeever-search-match,
+.edgeever-markdown-source-editor .edgeever-search-match {
   border-radius: 0.2rem;
   background-color: var(--search-match);
   box-shadow: 0 0 0 1px rgb(var(--brand-green-rgb) / 0.22);
 }
 
-.ProseMirror .edgeever-search-match-active {
+.ProseMirror .edgeever-search-match-active,
+.edgeever-markdown-source-editor .edgeever-search-match-active {
   background-color: var(--search-match-active);
   box-shadow: 0 0 0 2px rgb(var(--brand-green-rgb) / 0.4);
 }
@@ -1090,34 +1358,45 @@ textarea {
 }
 
 .ProseMirror h1 {
-  font-size: 1.875rem;
-  font-weight: 700;
+  font-size: 1.5em;
+  font-weight: 650;
   line-height: 1.28;
-  letter-spacing: -0.022em;
+  letter-spacing: -0.02em;
   margin: 0 0 0.85rem;
-  color: #0f172a;
+  color: #1a1d21;
+}
+
+/* Use one local face for both Latin and kana when Windows provides it. */
+@font-face {
+  font-family: "EdgeEver Japanese Heading";
+  src: local("Yu Gothic UI Semibold"), local("YuGothicUI-Semibold");
+  font-weight: 600;
+}
+
+:where(html:not([data-editor-body-font]) .edgeever-editor[data-editor-theme="default"] .ProseMirror) h1:lang(ja) {
+  font-family: "EdgeEver Japanese Heading", var(--edgeever-system-font-family);
 }
 
 .ProseMirror h2 {
-  font-size: 1.375rem;
-  font-weight: 650;
+  font-size: 1.25em;
+  font-weight: 600;
   line-height: 1.32;
   letter-spacing: -0.015em;
   margin: 1.4rem 0 0.6rem;
-  color: #0f172a;
+  color: #27272a;
 }
 
 .ProseMirror h3 {
-  font-size: 1.125rem;
+  font-size: 1.125em;
   font-weight: 600;
   line-height: 1.38;
   letter-spacing: -0.01em;
   margin: 1.15rem 0 0.5rem;
-  color: #1e293b;
+  color: #27272a;
 }
 
 .ProseMirror h4 {
-  font-size: 1.0625rem;
+  font-size: 1.0625em;
   font-weight: 600;
   line-height: 1.4;
   letter-spacing: -0.006em;
@@ -1126,7 +1405,7 @@ textarea {
 }
 
 .ProseMirror h5 {
-  font-size: 1rem;
+  font-size: 1em;
   font-weight: 600;
   line-height: 1.42;
   margin: 0.95rem 0 0.4rem;
@@ -1134,7 +1413,7 @@ textarea {
 }
 
 .ProseMirror h6 {
-  font-size: 0.9375rem;
+  font-size: 0.9375em;
   font-weight: 600;
   line-height: 1.45;
   margin: 0.85rem 0 0.35rem;
@@ -1168,24 +1447,57 @@ textarea {
  * rule links are indistinguishable from body text. Note/attachment chips below
  * use more specific selectors and keep their chip appearance. */
 .ProseMirror a {
-  color: var(--brand-green-text);
+  color: rgb(var(--slate-700-rgb));
   font-weight: 500;
   text-decoration: underline;
-  text-decoration-color: color-mix(in srgb, var(--brand-green-text) 45%, transparent);
+  text-decoration-color: color-mix(in srgb, rgb(var(--slate-700-rgb)) 45%, transparent);
   text-underline-offset: 2px;
   cursor: pointer;
   transition: color 150ms ease, text-decoration-color 150ms ease;
 }
 
 .ProseMirror a:hover {
-  color: var(--brand-green);
-  text-decoration-color: var(--brand-green);
+  color: rgb(var(--slate-950-rgb));
+  text-decoration-color: rgb(var(--slate-950-rgb));
 }
 
 .ProseMirror a:focus-visible {
   outline: 2px solid var(--brand-green);
   outline-offset: 2px;
   border-radius: 2px;
+}
+
+.ProseMirror a.edgeever-empty-external-link,
+.markdown-content a.edgeever-empty-external-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.5em;
+  min-height: 1.5em;
+  padding: 0 0.25em;
+  border: 1px solid rgb(var(--slate-200-rgb));
+  border-radius: 0.35em;
+  background: rgb(var(--slate-100-rgb));
+  color: rgb(var(--slate-700-rgb));
+  font-size: 0.9em;
+  font-weight: 700;
+  line-height: 1;
+  text-decoration: none;
+  vertical-align: baseline;
+}
+
+.ProseMirror a.edgeever-empty-external-link:hover,
+.markdown-content a.edgeever-empty-external-link:hover {
+  border-color: rgb(var(--slate-300-rgb));
+  background: rgb(var(--slate-200-rgb));
+  color: rgb(var(--slate-950-rgb));
+  text-decoration: none;
+}
+
+.ProseMirror a.edgeever-empty-external-link:focus-visible,
+.markdown-content a.edgeever-empty-external-link:focus-visible {
+  outline: 2px solid var(--brand-green);
+  outline-offset: 2px;
 }
 
 .ProseMirror a.edgeever-note-link,
@@ -1195,14 +1507,14 @@ textarea {
   gap: 0.2rem;
   max-width: min(100%, 32rem);
   padding: 0.03rem 0.32rem 0.05rem;
-  border: 1px solid var(--brand-green-border);
+  border: 1px solid rgb(var(--slate-200-rgb));
   border-radius: 0.35rem;
-  background: var(--brand-green-soft);
-  color: var(--brand-green-text);
+  background: rgb(var(--slate-100-rgb));
+  color: rgb(var(--slate-700-rgb));
   font-size: 0.9em;
   font-weight: 500;
   text-decoration: underline;
-  text-decoration-color: color-mix(in srgb, var(--brand-green) 55%, transparent);
+  text-decoration-color: color-mix(in srgb, rgb(var(--slate-500-rgb)) 55%, transparent);
   text-underline-offset: 2px;
   vertical-align: baseline;
   cursor: pointer;
@@ -1220,25 +1532,11 @@ textarea {
 
 .ProseMirror a.edgeever-note-link:hover,
 .ProseMirror a[href^="#memo="]:hover {
-  color: var(--brand-green-text);
-  border-color: var(--brand-green);
-  background: var(--brand-green-muted);
-  text-decoration-color: var(--brand-green-text);
-  box-shadow: 0 2px 8px rgb(var(--brand-green-rgb) / 0.1);
-}
-
-:root.dark .ProseMirror a.edgeever-note-link,
-:root.dark .ProseMirror a[href^="#memo="] {
-  border-color: var(--brand-green-border);
-  background: var(--brand-green-soft);
-  color: var(--brand-green-text);
-}
-
-:root.dark .ProseMirror a.edgeever-note-link:hover,
-:root.dark .ProseMirror a[href^="#memo="]:hover {
-  border-color: var(--brand-green);
-  background: var(--brand-green-muted);
-  color: var(--brand-green-text);
+  color: rgb(var(--slate-950-rgb));
+  border-color: rgb(var(--slate-300-rgb));
+  background: rgb(var(--slate-200-rgb));
+  text-decoration-color: rgb(var(--slate-950-rgb));
+  box-shadow: none;
 }
 
 .ProseMirror a.edgeever-attachment-link,
@@ -1386,8 +1684,12 @@ textarea {
   height: 1rem;
   margin: 0;
   border-radius: 3px;
-  accent-color: var(--brand-green);
+  accent-color: #1a1d21;
   cursor: pointer;
+}
+
+:root.dark .ProseMirror ul[data-type="taskList"] li[data-checked] > label input {
+  accent-color: #e7ebe8;
 }
 
 .ProseMirror ul[data-type="taskList"] li[data-checked] > div {
@@ -1440,22 +1742,28 @@ textarea {
 
 .ProseMirror blockquote {
   margin: 0 0 1rem;
-  border-left: 3px solid var(--brand-green);
-  border-radius: 1px 4px 4px 1px;
-  padding: 0.35rem 0.5rem 0.35rem 0.85rem;
-  color: #334155;
-  background: color-mix(in srgb, var(--brand-green) 4%, transparent);
+  border: 0;
+  border-radius: 8px;
+  padding: 0.75rem 1rem;
+  color: var(--edgeever-theme-blockquote-text, #3d4450);
+  background: var(--edgeever-theme-blockquote-background, #f3f5f7);
 }
 
-.ProseMirror code {
-  border: 1px solid #d4ebdc;
-  border-radius: 4px;
-  background: #f2f9f5;
-  padding: 0.12rem 0.38rem;
+.ProseMirror [data-leeef-excerpt-timestamp] {
   font-size: 0.875em;
-  font-weight: 550;
-  color: #0d5f3a;
-  font-family: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  opacity: 0.75;
+}
+
+.ProseMirror :not(pre) > code {
+  border: 0;
+  border-radius: 4px;
+  background: #f3f4f6;
+  box-shadow: none;
+  padding: 2px 6px;
+  font-size: var(--editor-code-font-size, 0.875em);
+  font-weight: 600;
+  color: #1f2937;
+  font-family: var(--edgeever-theme-font-mono, "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
 }
 
 .ProseMirror pre {
@@ -1472,8 +1780,10 @@ textarea {
 .ProseMirror pre code {
   border: 0;
   background: transparent;
+  box-shadow: none;
   padding: 0;
   color: inherit;
+  font-weight: 550;
 }
 
 .ProseMirror .edgeever-code-block,
@@ -1503,21 +1813,21 @@ textarea {
 
 .ProseMirror .edgeever-code-copy-button:hover,
 .ProseMirror .edgeever-code-copy-button:focus-visible {
-  border-color: var(--brand-green);
-  color: var(--brand-green-text);
+  border-color: #1a1d21;
+  color: #1a1d21;
   background: rgb(255 255 255 / 0.96);
-  box-shadow: 0 1px 4px rgb(var(--brand-green-rgb) / 0.12);
+  box-shadow: 0 1px 4px rgb(26 29 33 / 0.08);
   outline: none;
 }
 
 .ProseMirror .edgeever-code-source {
   overflow-x: auto;
-  border: 1px solid rgb(var(--slate-300-rgb) / 0.6);
+  border: 1px solid var(--edgeever-theme-code-block-border, rgb(var(--slate-300-rgb) / 0.6));
   border-radius: 8px;
-  background: rgb(var(--slate-50-rgb) / 0.75);
+  background: var(--edgeever-theme-code-block-background, rgb(var(--slate-50-rgb) / 0.75));
   padding: 0.9rem 1rem;
-  color: #0f172a;
-  font-family: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  color: var(--edgeever-theme-code-block-text, #0f172a);
+  font-family: var(--edgeever-theme-font-mono, "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace);
   font-size: 0.875em;
   white-space: pre;
   padding-right: 5.5rem;
@@ -1529,26 +1839,24 @@ textarea {
   background: transparent;
 }
 
-@media (min-width: 1280px) {
-  .ProseMirror .edgeever-mermaid-code-block {
-    max-width: min(60vw, 52rem);
-    margin-inline: auto;
-  }
-}
-
 .ProseMirror .edgeever-mermaid-toolbar {
-  position: absolute;
-  top: 0.5rem;
-  right: 0.5rem;
-  z-index: 2;
   display: flex;
+  width: fit-content;
+  margin: 0 0 0.25rem auto;
   gap: 0.25rem;
   padding: 0.25rem;
-  border: 1px solid #d9e2dc;
+  border: 1px solid #e3ece7;
   border-radius: 7px;
   background: rgb(255 255 255 / 0.94);
   box-shadow: 0 1px 3px rgb(15 23 42 / 0.08);
   backdrop-filter: blur(6px);
+}
+
+@media (hover: hover) and (pointer: fine) and (not (any-pointer: coarse)) {
+  .ProseMirror .edgeever-mermaid-code-block:not(:hover):not(:focus-within) .edgeever-mermaid-toolbar {
+    opacity: 0;
+    pointer-events: none;
+  }
 }
 
 .ProseMirror .edgeever-mermaid-tool-button {
@@ -1595,15 +1903,15 @@ textarea {
   display: flex;
   max-height: min(70vh, 44rem);
   min-height: 6rem;
-  align-items: center;
-  justify-content: center;
+  align-items: flex-start;
+  justify-content: flex-start;
   overflow: auto;
   overscroll-behavior-x: contain;
   overscroll-behavior-y: auto;
-  padding: 3.25rem 1rem 1rem;
-  border: 1px solid #d9e2dc;
+  padding: 1rem;
+  border: 1px solid #e3ece7;
   border-radius: 8px;
-  background: #fbfdfb;
+  background: var(--workspace-editor);
   scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 
@@ -1620,18 +1928,29 @@ textarea {
 
 .ProseMirror .edgeever-mermaid-svg {
   display: flex;
-  width: 100%;
-  min-width: 0;
+  width: max-content;
+  min-width: 100%;
+  flex: none;
   align-self: flex-start;
   justify-content: center;
 }
 
 .ProseMirror .edgeever-mermaid-svg svg {
   display: block;
-  width: auto;
-  max-width: 100%;
-  height: auto;
-  max-height: 30rem;
+  width: var(--mermaid-display-width, auto);
+  max-width: none;
+  height: var(--mermaid-display-height, auto);
+  max-height: none;
+  flex: none;
+}
+
+.ProseMirror .edgeever-mermaid-svg text {
+  font-family: var(--editor-body-font-family, var(--edgeever-system-font-family));
+  font-synthesis: weight;
+}
+
+.ProseMirror .edgeever-mermaid-svg text[font-weight="500"] {
+  font-weight: 550;
 }
 
 .ProseMirror .edgeever-mermaid-source {
@@ -1658,29 +1977,46 @@ textarea {
   border-top: 1px solid var(--memo-content-divider-color);
 }
 
-/* Semantic merge boundaries — stronger than decorative theme hairlines. */
+/* Semantic merge boundaries — soft faded hairline to avoid visual clutter. */
 .ProseMirror hr.edgeever-merge-divider,
 .ProseMirror hr[data-edgeever-merge-divider] {
   margin: var(--memo-content-divider-spacing) 0;
-  height: 0;
+  height: 1px;
   border: 0;
-  border-top: 2px solid var(--memo-content-divider-color);
-  background: transparent;
+  background: linear-gradient(
+    to right,
+    transparent,
+    color-mix(in srgb, currentColor 20%, transparent) 16%,
+    color-mix(in srgb, currentColor 20%, transparent) 84%,
+    transparent
+  );
 }
 
-.ProseMirror img {
+.ProseMirror img:not(.ProseMirror-separator),
+.markdown-content img {
   display: block;
   max-width: 100%;
   max-height: min(68vh, 720px);
   height: auto;
   object-fit: contain;
   margin: 1rem 0;
-  border: 1px solid var(--brand-green-border);
-  border-radius: 8px;
+  box-sizing: border-box;
+  background: #ffffff;
+  border: 1px solid #e5e7eb;
+  border-radius: 12px;
+  padding: 6px;
+  box-shadow: 0 4px 12px -2px rgba(0, 0, 0, 0.08);
+}
+
+:root.dark .ProseMirror img:not(.ProseMirror-separator),
+:root.dark .markdown-content img {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 255, 255, 0.12);
+  box-shadow: 0 4px 12px -2px rgba(0, 0, 0, 0.35);
 }
 
 .ProseMirror img.ProseMirror-selectednode {
-  outline: 2px solid var(--brand-green);
+  outline: 2px solid rgb(var(--slate-500-rgb) / 0.6);
   outline-offset: 3px;
 }
 
@@ -1692,7 +2028,7 @@ textarea {
   height: clamp(12rem, 42vw, 28rem);
   overflow: hidden;
   margin: 1rem 0;
-  border: 1px solid var(--brand-green-border);
+  border: 1px solid hsl(var(--border));
   border-radius: 8px;
   background:
     linear-gradient(110deg, transparent 24%, rgb(255 255 255 / 0.72) 42%, transparent 60%) -18rem 0 / 18rem 100% no-repeat,
@@ -1732,9 +2068,9 @@ textarea {
   transform: translateX(-50%);
   border: 1px solid rgb(var(--slate-300-rgb) / 0.8);
   border-radius: 999px;
-  background: rgb(255 255 255 / 0.92);
+  background: hsl(var(--card));
   padding: 0.4rem 0.75rem;
-  color: #475569;
+  color: hsl(var(--foreground));
   box-shadow: 0 4px 16px rgb(15 23 42 / 0.12);
   font-size: 0.75rem;
   font-weight: 600;
@@ -1745,10 +2081,60 @@ textarea {
 .ProseMirror .edgeever-image-upload-placeholder__spinner {
   width: 0.85rem;
   height: 0.85rem;
-  border: 2px solid rgb(var(--brand-green-rgb) / 0.2);
-  border-top-color: var(--brand-green);
+  border: 2px solid rgb(var(--slate-500-rgb) / 0.2);
+  border-top-color: rgb(var(--slate-500-rgb));
   border-radius: 999px;
   animation: edgeever-image-placeholder-spin 700ms linear infinite;
+}
+
+.ProseMirror .edgeever-file-upload-placeholder {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  width: min(100%, 48rem);
+  min-height: 3.5rem;
+  margin: 0.5rem 0;
+  padding: 0.75rem 1rem;
+  border: 1px solid hsl(var(--border));
+  border-radius: 0.75rem;
+  background: rgb(var(--slate-100-rgb) / 0.55);
+  box-shadow: 0 1px 3px rgb(15 23 42 / 0.08);
+  line-height: normal;
+}
+
+.ProseMirror .edgeever-file-upload-placeholder__icon {
+  display: flex;
+  flex: none;
+  width: 1.4rem;
+  height: 1.4rem;
+  color: rgb(var(--slate-500-rgb));
+}
+
+.ProseMirror .edgeever-file-upload-placeholder__icon svg {
+  width: 100%;
+  height: 100%;
+}
+
+.ProseMirror .edgeever-file-upload-placeholder__filename {
+  min-width: 0;
+  overflow: hidden;
+  color: rgb(var(--slate-800-rgb));
+  font-size: 0.875rem;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ProseMirror .edgeever-file-upload-placeholder__status {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 0.4rem;
+  margin-left: auto;
+  color: rgb(var(--slate-500-rgb));
+  font-size: 0.75rem;
+  font-weight: 600;
+  white-space: nowrap;
 }
 
 @keyframes edgeever-image-placeholder-shimmer {
@@ -1780,25 +2166,63 @@ textarea {
   margin: 0;
 }
 
+.ProseMirror .edgeever-image-node img[draggable="true"] {
+  cursor: grab;
+}
+
+.ProseMirror .edgeever-image-node img[draggable="true"]:active {
+  cursor: grabbing;
+}
+
+.edgeever-image-drop-indicator {
+  position: fixed;
+  z-index: 100;
+  pointer-events: none;
+  background: hsl(var(--foreground));
+  border-radius: 2px;
+}
+
 .ProseMirror .edgeever-image-node.is-selected img {
-  outline: 2px solid var(--brand-green);
+  outline: 2px solid rgb(var(--slate-500-rgb) / 0.6);
   outline-offset: 3px;
 }
 
-.ProseMirror .edgeever-image-controls {
-  position: absolute;
-  right: 0.5rem;
-  top: 0.5rem;
+.ProseMirror .edgeever-image-panel {
+  position: relative;
   z-index: 2;
   display: flex;
+  max-width: 100%;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  margin-top: 0.5rem;
   align-items: center;
   gap: 0.35rem;
-  border: 1px solid rgba(var(--brand-green-200-rgb), 0.95);
+  border: 1px solid hsl(var(--border));
   border-radius: 8px;
-  background: rgba(255, 255, 255, 0.94);
+  background: hsl(var(--card));
   padding: 0.3rem;
-  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.1);
   line-height: 1;
+  color: hsl(var(--foreground));
+  font-family: var(--ui-font-family, Inter, ui-sans-serif, system-ui, sans-serif);
+}
+
+.ProseMirror .edgeever-image-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  width: 100%;
+}
+
+.ProseMirror .edgeever-image-panel :is(.edgeever-image-preview-button, .edgeever-image-preset, .edgeever-image-alignment) {
+  color: hsl(var(--foreground));
+}
+
+.ProseMirror .edgeever-image-resource-actions:not(:empty) {
+  width: 100%;
+  border-top: 1px solid hsl(var(--border));
+  padding-top: 0.3rem;
 }
 
 .ProseMirror .edgeever-image-preview-control {
@@ -1806,11 +2230,11 @@ textarea {
   right: 0.5rem;
   top: 0.5rem;
   z-index: 2;
-  border: 1px solid rgba(var(--brand-green-200-rgb), 0.95);
+  border: 1px solid hsl(var(--border));
   border-radius: 8px;
-  background: rgba(255, 255, 255, 0.94);
+  background: hsl(var(--card));
   padding: 0.3rem;
-  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.1);
   line-height: 1;
   opacity: 0;
   pointer-events: none;
@@ -1891,22 +2315,67 @@ textarea {
   max-height: 18rem;
   margin: 0;
   object-fit: cover;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  box-shadow: none;
+  background: transparent;
+}
+
+/* Height fit keeps the full source image inside a consistent gallery tile. */
+.ProseMirror [data-edgeever-image-gallery][data-image-gallery-fit="height"] > img,
+.ProseMirror [data-edgeever-image-gallery][data-image-gallery-fit="height"] .edgeever-image-gallery__content img {
+  height: 18rem;
+  min-height: 0;
+  object-fit: contain;
+}
+
+.ProseMirror .edgeever-image-gallery__group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+}
+
+.ProseMirror .edgeever-image-gallery__group + .edgeever-image-gallery__group {
+  border-inline-start: 1px solid hsl(var(--border));
+  padding-inline-start: 0.25rem;
 }
 
 .ProseMirror .edgeever-image-gallery__toolbar {
-  position: relative;
+  position: absolute;
+  z-index: 10;
+  visibility: hidden;
+  pointer-events: none;
   display: flex;
   flex-wrap: wrap;
   width: fit-content;
   max-width: 100%;
-  margin-bottom: 0.5rem;
   align-items: center;
   gap: 0.25rem;
-  border: 1px solid rgba(var(--brand-green-200-rgb), 0.95);
+  border: 1px solid hsl(var(--border));
   border-radius: 8px;
-  background: rgba(255, 255, 255, 0.96);
+  background: hsl(var(--card));
   padding: 0.3rem;
-  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.1);
+}
+
+/* Bridge the gap so the pointer can reach the floating toolbar. */
+.ProseMirror .edgeever-image-gallery__toolbar::after {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  top: 100%;
+  height: 0.5rem;
+}
+
+.ProseMirror .edgeever-image-gallery__toolbar[data-placement^="bottom"]::after {
+  top: auto;
+  bottom: 100%;
+}
+
+.ProseMirror .edgeever-image-gallery__toolbar[data-visible="true"] {
+  visibility: visible;
+  pointer-events: auto;
 }
 
 .ProseMirror .edgeever-image-gallery__button {
@@ -1914,21 +2383,24 @@ textarea {
   height: 2rem;
   border-radius: 6px;
   padding: 0 0.5rem;
-  color: #475569;
+  color: hsl(var(--foreground));
   font-size: 0.75rem;
   font-weight: 650;
   line-height: 1;
 }
 
-.ProseMirror .edgeever-image-gallery__button:hover,
+.ProseMirror .edgeever-image-gallery__button:hover {
+  background: var(--workspace-hover);
+}
+
 .ProseMirror .edgeever-image-gallery__button:focus-visible,
 .ProseMirror .edgeever-image-gallery__button.is-active {
-  background: var(--brand-green-muted);
-  color: var(--brand-green-text);
+  background: color-mix(in srgb, var(--workspace-selection) 65%, hsl(var(--card)));
+  color: hsl(var(--foreground));
 }
 
 .ProseMirror .edgeever-image-gallery__button:focus-visible {
-  outline: 2px solid var(--brand-green);
+  outline: 2px solid rgb(var(--slate-500-rgb));
   outline-offset: 1px;
 }
 
@@ -1953,17 +2425,17 @@ textarea {
   align-items: center;
   justify-content: center;
   border-radius: 6px;
-  color: #475569;
+  color: hsl(var(--foreground));
 }
 
 .ProseMirror .edgeever-image-preview-button:hover,
 .ProseMirror .edgeever-image-preview-button:focus-visible {
-  background: var(--brand-green-muted);
-  color: var(--brand-green-text);
+  background: var(--workspace-hover);
+  color: hsl(var(--foreground));
 }
 
 .ProseMirror .edgeever-image-preview-button:focus-visible {
-  outline: 2px solid var(--brand-green);
+  outline: 2px solid rgb(var(--slate-500-rgb));
   outline-offset: 2px;
 }
 
@@ -1980,9 +2452,39 @@ textarea {
 }
 
 .ProseMirror .edgeever-image-presets {
+  display: contents;
+}
+
+.ProseMirror .edgeever-image-alignments {
   display: flex;
   align-items: center;
   gap: 0.2rem;
+}
+
+.ProseMirror .edgeever-image-alignment {
+  display: inline-flex;
+  width: 2rem;
+  height: 2rem;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  color: hsl(var(--foreground));
+}
+
+.ProseMirror .edgeever-image-alignment:hover {
+  background: var(--workspace-hover);
+}
+
+.ProseMirror .edgeever-image-alignment.is-active {
+  background: color-mix(in srgb, var(--workspace-selection) 65%, hsl(var(--card)));
+  color: hsl(var(--foreground));
+}
+
+.ProseMirror .edgeever-image-alignment:focus-visible,
+.ProseMirror .edgeever-image-preset:focus-visible,
+.ProseMirror .edgeever-image-resize-handle:focus-visible {
+  outline: 2px solid rgb(var(--slate-500-rgb));
+  outline-offset: 2px;
 }
 
 .ProseMirror .edgeever-image-preset {
@@ -1992,29 +2494,36 @@ textarea {
   align-items: center;
   justify-content: center;
   border-radius: 6px;
-  color: #475569;
+  color: hsl(var(--foreground));
   font-size: 0.75rem;
   font-weight: 700;
 }
 
-.ProseMirror .edgeever-image-preset:hover,
+.ProseMirror .edgeever-image-preset:hover {
+  background: var(--workspace-hover);
+}
+
 .ProseMirror .edgeever-image-preset.is-active {
-  background: var(--brand-green-muted);
-  color: var(--brand-green-text);
+  background: color-mix(in srgb, var(--workspace-selection) 65%, hsl(var(--card)));
+  color: hsl(var(--foreground));
 }
 
 .ProseMirror .edgeever-image-resize-handle {
-  width: 1.75rem;
-  height: 1.75rem;
+  display: inline-flex;
+  width: 2rem;
+  height: 2rem;
+  flex: 0 0 2rem;
+  align-items: center;
+  justify-content: center;
   border-radius: 6px;
-  background:
-    linear-gradient(135deg, transparent 46%, var(--brand-green) 48%, var(--brand-green) 54%, transparent 56%),
-    linear-gradient(135deg, transparent 62%, rgba(var(--brand-green-600-rgb), 0.8) 64%, rgba(var(--brand-green-600-rgb), 0.8) 70%, transparent 72%);
+  background: transparent;
+  color: hsl(var(--foreground));
   cursor: ew-resize;
+  touch-action: none;
 }
 
 .ProseMirror .edgeever-image-resize-handle:hover {
-  background-color: var(--brand-green-muted);
+  background-color: var(--workspace-hover);
 }
 
 .ProseMirror.edgeever-note-rich-editor p.is-empty::before {
@@ -2030,6 +2539,123 @@ textarea {
 
 :root.dark .ProseMirror.edgeever-note-rich-editor p.is-empty::before {
   color: #64748b;
+}
+
+/* Show a borderless monospace H1-H6 level indicator in the left gutter only on the active heading line. */
+.edgeever-editor[data-editor-theme="default"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h1[data-active-heading="true"],
+.edgeever-editor[data-editor-theme="default"]:not([data-note-heading-style="numbered"]) .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h2[data-active-heading="true"],
+.edgeever-editor[data-editor-theme="default"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h3[data-active-heading="true"],
+.edgeever-editor[data-editor-theme="default"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h4[data-active-heading="true"],
+.edgeever-editor[data-editor-theme="default"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h5[data-active-heading="true"],
+.edgeever-editor[data-editor-theme="default"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h6[data-active-heading="true"] {
+  position: relative;
+}
+
+.edgeever-editor[data-editor-theme="default"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h1[data-active-heading="true"]::before,
+.edgeever-editor[data-editor-theme="default"]:not([data-note-heading-style="numbered"]) .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h2[data-active-heading="true"]::before,
+.edgeever-editor[data-editor-theme="default"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h3[data-active-heading="true"]::before,
+.edgeever-editor[data-editor-theme="default"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h4[data-active-heading="true"]::before,
+.edgeever-editor[data-editor-theme="default"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h5[data-active-heading="true"]::before,
+.edgeever-editor[data-editor-theme="default"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h6[data-active-heading="true"]::before {
+  position: absolute;
+  top: 0;
+  right: calc(100% + 0.5rem);
+  display: inline-flex;
+  align-items: center;
+  height: calc(var(--editor-body-font-size, 1rem) * var(--active-heading-line-factor, 1.55));
+  color: rgb(var(--slate-400-rgb) / 0.85);
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+  user-select: none;
+  pointer-events: none;
+}
+
+:root.dark .edgeever-editor[data-editor-theme="default"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h1[data-active-heading="true"]::before,
+:root.dark .edgeever-editor[data-editor-theme="default"]:not([data-note-heading-style="numbered"]) .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h2[data-active-heading="true"]::before,
+:root.dark .edgeever-editor[data-editor-theme="default"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h3[data-active-heading="true"]::before,
+:root.dark .edgeever-editor[data-editor-theme="default"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h4[data-active-heading="true"]::before,
+:root.dark .edgeever-editor[data-editor-theme="default"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h5[data-active-heading="true"]::before,
+:root.dark .edgeever-editor[data-editor-theme="default"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h6[data-active-heading="true"]::before {
+  color: rgb(var(--slate-400-rgb) / 0.72);
+}
+
+.edgeever-editor[data-editor-theme="default"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h1[data-active-heading="true"]::before {
+  content: "H1";
+  --active-heading-line-factor: 1.92;
+}
+
+.edgeever-editor[data-editor-theme="default"]:not([data-note-heading-style="numbered"]) .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h2[data-active-heading="true"]::before {
+  content: "H2";
+  --active-heading-line-factor: 1.65;
+}
+
+.edgeever-editor[data-editor-theme="default"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h3[data-active-heading="true"]::before {
+  content: "H3";
+  --active-heading-line-factor: 1.5525;
+}
+
+.edgeever-editor[data-editor-theme="default"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h4[data-active-heading="true"]::before {
+  content: "H4";
+  --active-heading-line-factor: 1.4875;
+}
+
+.edgeever-editor[data-editor-theme="default"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h5[data-active-heading="true"]::before {
+  content: "H5";
+  --active-heading-line-factor: 1.42;
+}
+
+.edgeever-editor[data-editor-theme="default"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h6[data-active-heading="true"]::before {
+  content: "H6";
+  --active-heading-line-factor: 1.36;
+}
+
+/* Clear the left accent border in bar heading style. */
+.edgeever-editor[data-editor-theme="default"][data-note-heading-style="bar"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h2[data-active-heading="true"]::before {
+  right: calc(100% + 0.45rem + 4px);
+}
+
+.edgeever-editor[data-editor-theme="default"][data-note-heading-style="bar"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h3[data-active-heading="true"]::before {
+  right: calc(100% + 0.45rem + 3px);
+}
+
+/* Preserve the numbered H2 counter badge while surfacing H2 in its active-only kicker. */
+.edgeever-editor[data-editor-theme="default"][data-note-heading-style="numbered"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h2[data-active-heading="true"]::after {
+  content: "H2 · SECTION " counter(note-prose-h2, decimal-leading-zero);
+}
+
+.edgeever-editor[data-editor-theme="default"][data-note-heading-style="numbered"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h2[data-active-heading="true"]:last-of-type::after {
+  content: "H2 · SUMMARY";
+}
+
+.edgeever-editor[data-editor-theme="default"][data-note-heading-style="numbered"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h4[data-active-heading="true"]::before {
+  top: 1px;
+  --active-heading-line-factor: 1.4;
+}
+
+@media (max-width: 639px) {
+  .edgeever-editor[data-editor-theme="default"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] :is(h1, h3, h4, h5, h6)[data-active-heading="true"]::before,
+  .edgeever-editor[data-editor-theme="default"]:not([data-note-heading-style="numbered"]) .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h2[data-active-heading="true"]::before {
+    content: none;
+  }
+}
+
+@media print {
+  .edgeever-editor[data-editor-theme="default"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] :is(h1, h3, h4, h5, h6)[data-active-heading="true"]::before,
+  .edgeever-editor[data-editor-theme="default"]:not([data-note-heading-style="numbered"]) .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h2[data-active-heading="true"]::before {
+    content: none !important;
+  }
+
+  .edgeever-editor[data-editor-theme="default"][data-note-heading-style="numbered"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h2[data-active-heading="true"]::after {
+    content: "SECTION " counter(note-prose-h2, decimal-leading-zero);
+  }
+
+  .edgeever-editor[data-editor-theme="default"][data-note-heading-style="numbered"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h2[data-active-heading="true"]:last-of-type::after {
+    content: "SUMMARY";
+  }
 }
 
 /* Custom premium scrollbar style */
@@ -2055,7 +2681,7 @@ textarea {
 
 /* Standard Markdown Content Rendering Styles */
 .markdown-content {
-  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-family: var(--ui-font-family, Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
   color: #1e293b;
   line-height: 1.7;
   word-break: break-word;
@@ -2125,6 +2751,21 @@ textarea {
   border-left: 4px solid var(--brand-green);
   padding-left: 0.75rem;
 }
+.markdown-content h4 {
+  font-size: 1rem;
+  font-weight: 600;
+  color: #1e293b;
+  margin-top: 1.25rem;
+  margin-bottom: 0.5rem;
+}
+.markdown-content h5,
+.markdown-content h6 {
+  font-size: 0.9375rem;
+  font-weight: 600;
+  color: #334155;
+  margin-top: 1rem;
+  margin-bottom: 0.4rem;
+}
 .markdown-content p {
   margin: 0.85rem 0;
   font-size: 0.875rem;
@@ -2137,8 +2778,8 @@ textarea {
 .markdown-content blockquote {
   border-left: 4px solid var(--brand-green);
   padding: 0.5rem 0 0.5rem 1rem;
-  background-color: var(--brand-green-soft);
-  color: var(--brand-green-text);
+  background-color: var(--edgeever-theme-blockquote-background, var(--brand-green-soft));
+  color: var(--edgeever-theme-blockquote-text, var(--brand-green-text));
   font-weight: 500;
   border-radius: 0 4px 4px 0;
   margin: 1.25rem auto;
@@ -2158,29 +2799,31 @@ textarea {
   font-size: 0.875rem;
 }
 .markdown-content pre {
-  background-color: #f7fbf8;
-  color: #1e293b;
-  border: 1px solid #d9eadf;
+  background-color: var(--edgeever-theme-code-block-background, #f7fbf8);
+  color: var(--edgeever-theme-code-block-text, #1e293b);
+  border: 1px solid var(--edgeever-theme-code-block-border, #d9eadf);
   padding: 1rem;
   border-radius: 6px;
   overflow-x: auto;
-  font-family: monospace;
+  font-family: var(--edgeever-theme-font-mono, monospace);
   font-size: 0.8rem;
   line-height: 1.5;
   margin: 1rem 0;
 }
-.markdown-content code {
-  font-family: "JetBrains Mono", "Fira Code", monospace;
-  background-color: #f2f9f5;
-  color: #0d5f3a;
-  border: 1px solid #d4ebdc;
-  padding: 0.125rem 0.38rem;
+.markdown-content :not(pre) > code {
+  font-family: var(--edgeever-theme-font-mono, "JetBrains Mono", "Fira Code", monospace);
+  background-color: var(--edgeever-theme-inline-code-background, #f3f4f6);
+  box-shadow: none;
+  color: var(--edgeever-theme-inline-code-text, #1f2937);
+  border: 0;
+  padding: 2px 6px;
   border-radius: 4px;
   font-size: 0.8rem;
-  font-weight: 550;
+  font-weight: 600;
 }
 .markdown-content pre code {
   background-color: transparent;
+  box-shadow: none;
   border: 0;
   color: inherit;
   padding: 0;
@@ -2230,46 +2873,41 @@ textarea {
   table-layout: fixed;
 }
 
-/* Container query responsive column distributions for 1-4 columns */
-.ProseMirror table:has(> colgroup > col:first-child:last-child),
-.markdown-content table:has(> colgroup > col:first-child:last-child) {
-  --mobile-table-column-width: 100cqi;
-}
-
-.ProseMirror table:has(> colgroup > col:first-child:nth-last-child(2)),
-.markdown-content table:has(> colgroup > col:first-child:nth-last-child(2)) {
-  --mobile-table-column-width: 50cqi;
-}
-
-.ProseMirror table:has(> colgroup > col:first-child:nth-last-child(3)),
-.markdown-content table:has(> colgroup > col:first-child:nth-last-child(3)) {
-  --mobile-table-column-width: calc(100cqi / 3);
-}
-
-.ProseMirror table:has(> colgroup > col:first-child:nth-last-child(4)),
-.markdown-content table:has(> colgroup > col:first-child:nth-last-child(4)) {
-  --mobile-table-column-width: 25cqi;
-}
-
-/* For tables with 5+ columns on narrow viewports, expand width and scroll inside tableWrapper */
-.ProseMirror table:has(> colgroup > col:first-child:nth-last-child(n+5)),
-.markdown-content table:has(> colgroup > col:first-child:nth-last-child(n+5)) {
+/* For tables with 9+ columns on narrow viewports, expand width and scroll inside tableWrapper */
+.ProseMirror table:has(> colgroup > col:first-child:nth-last-child(n+9)),
+.markdown-content table:has(> colgroup > col:first-child:nth-last-child(n+9)) {
   width: max-content;
   --mobile-table-column-width: clamp(4.5rem, 24cqi, 12rem);
 }
 
-/* For tables without colgroup (plain markdown or pasted html), allow natural distribution */
+/* Tables with up to 8 columns (or no colgroup): distribute widths by content */
 .ProseMirror table:not(:has(colgroup)),
-.markdown-content table:not(:has(colgroup)) {
+.ProseMirror table:has(> colgroup > col:first-child:nth-last-child(-n+8)),
+.markdown-content table:not(:has(colgroup)),
+.markdown-content table:has(> colgroup > col:first-child:nth-last-child(-n+8)) {
   table-layout: auto;
   width: 100%;
   min-width: 100%;
 }
 
-.ProseMirror table col,
-.markdown-content table col {
-  width: var(--mobile-table-column-width) !important;
-  min-width: var(--mobile-table-column-width) !important;
+.ProseMirror table:not(:has(colgroup)) th,
+.ProseMirror table:not(:has(colgroup)) td,
+.ProseMirror table:has(> colgroup > col:first-child:nth-last-child(-n+8)) th,
+.ProseMirror table:has(> colgroup > col:first-child:nth-last-child(-n+8)) td,
+.markdown-content table:not(:has(colgroup)) th,
+.markdown-content table:not(:has(colgroup)) td,
+.markdown-content table:has(> colgroup > col:first-child:nth-last-child(-n+8)) th,
+.markdown-content table:has(> colgroup > col:first-child:nth-last-child(-n+8)) td {
+  width: auto;
+  min-width: 0;
+  max-width: none;
+}
+
+/* Release colgroup columns from the fixed variable width as well */
+.ProseMirror table:has(> colgroup > col:first-child:nth-last-child(-n+8)) col,
+.markdown-content table:has(> colgroup > col:first-child:nth-last-child(-n+8)) col {
+  width: auto !important;
+  min-width: 0 !important;
 }
 
 .ProseMirror th,
@@ -2296,11 +2934,25 @@ textarea {
 
 .ProseMirror th,
 .markdown-content th {
-  background: rgb(var(--slate-100-rgb) / 0.75);
-  color: #0f172a;
+  background: #f3f4f6;
+  color: #111827;
   font-size: 0.84rem;
-  font-weight: 600;
+  font-weight: 700;
   letter-spacing: -0.01em;
+}
+
+.ProseMirror th strong,
+.ProseMirror th b,
+.markdown-content th strong,
+.markdown-content th b {
+  color: inherit;
+}
+
+.ProseMirror td strong,
+.ProseMirror td b,
+.markdown-content td strong,
+.markdown-content td b {
+  color: #111827;
 }
 
 .ProseMirror th:last-child,
@@ -2317,7 +2969,7 @@ textarea {
 
 .ProseMirror tbody tr:nth-child(even) td,
 .markdown-content tbody tr:nth-child(even) td {
-  background: rgb(var(--slate-50-rgb) / 0.5);
+  background: #f1f5f9;
 }
 
 .ProseMirror tbody tr:hover td,
@@ -2369,8 +3021,15 @@ textarea {
 
 :root.dark .ProseMirror th,
 :root.dark .markdown-content th {
-  background: rgb(var(--slate-100-rgb) / 0.9);
-  color: #f1f5f9;
+  background: rgb(255 255 255 / 0.06);
+  color: hsl(var(--foreground));
+}
+
+:root.dark .ProseMirror td strong,
+:root.dark .ProseMirror td b,
+:root.dark .markdown-content td strong,
+:root.dark .markdown-content td b {
+  color: #f3f4f6;
 }
 
 :root.dark .ProseMirror .tableWrapper,
@@ -2389,12 +3048,12 @@ textarea {
 
 :root.dark .ProseMirror tbody tr:nth-child(even) td,
 :root.dark .markdown-content tbody tr:nth-child(even) td {
-  background: rgb(var(--slate-50-rgb) / 0.6);
+  background: rgb(255 255 255 / 0.06);
 }
 
 :root.dark .ProseMirror tbody tr:hover td,
 :root.dark .markdown-content tbody tr:hover td {
-  background: rgb(var(--slate-100-rgb) / 0.8);
+  background: rgb(255 255 255 / 0.055);
 }
 
 :root.dark .edgeever-paper,
@@ -2407,35 +3066,41 @@ textarea {
 }
 
 :root.dark .ProseMirror blockquote {
-  color: hsl(var(--foreground));
-  background: color-mix(in srgb, var(--brand-green) 7%, transparent);
+  color: var(--edgeever-theme-blockquote-text, hsl(var(--foreground)));
+  background: var(--edgeever-theme-blockquote-background, rgb(255 255 255 / 0.05));
 }
 
-:root.dark .ProseMirror code,
-:root.dark .markdown-content code {
-  border-color: rgb(var(--brand-green-rgb) / 0.28);
-  background: rgb(var(--brand-green-rgb) / 0.1);
-  color: var(--brand-green-text);
+:root.dark .ProseMirror :not(pre) > code,
+:root.dark .markdown-content :not(pre) > code {
+  background: var(--edgeever-theme-inline-code-background, rgba(255, 255, 255, 0.08));
+  box-shadow: none;
+  color: var(--edgeever-theme-inline-code-text, #e5e7eb);
+}
+
+:root.dark .ProseMirror pre code,
+:root.dark .markdown-content pre code {
+  background: transparent;
+  box-shadow: none;
 }
 
 :root.dark .ProseMirror pre,
 :root.dark .markdown-content pre {
-  border-color: rgb(var(--slate-200-rgb) / 0.8);
-  background: rgb(var(--slate-100-rgb) / 0.8);
-  color: hsl(var(--foreground));
+  border-color: var(--edgeever-theme-code-block-border, rgb(var(--slate-200-rgb) / 0.8));
+  background: var(--edgeever-theme-code-block-background, rgb(var(--slate-100-rgb) / 0.8));
+  color: var(--edgeever-theme-code-block-text, hsl(var(--foreground)));
 }
 
-:root.dark .ProseMirror .edgeever-code-copy-button {
-  border-color: rgb(var(--slate-200-rgb) / 0.9);
-  background: rgb(var(--slate-100-rgb) / 0.9);
-  color: rgb(var(--slate-500-rgb));
+:root:is(.dark:not([data-edgeever-code-highlight]), [data-edgeever-code-highlight="dark"]) .ProseMirror .edgeever-code-copy-button {
+  border-color: rgb(255 255 255 / 0.16);
+  background: rgb(24 27 34 / 0.86);
+  color: #cbd5e1;
 }
 
-:root.dark .ProseMirror .edgeever-code-copy-button:hover,
-:root.dark .ProseMirror .edgeever-code-copy-button:focus-visible {
+:root:is(.dark:not([data-edgeever-code-highlight]), [data-edgeever-code-highlight="dark"]) .ProseMirror .edgeever-code-copy-button:hover,
+:root:is(.dark:not([data-edgeever-code-highlight]), [data-edgeever-code-highlight="dark"]) .ProseMirror .edgeever-code-copy-button:focus-visible {
   border-color: var(--brand-green);
   color: var(--brand-green-text);
-  background: rgb(var(--slate-200-rgb));
+  background: rgb(36 40 50 / 0.96);
 }
 
 :root.dark .ProseMirror .edgeever-mermaid-code-block {
@@ -2464,9 +3129,9 @@ textarea {
 }
 
 :root.dark .ProseMirror .edgeever-code-source {
-  border-color: rgb(var(--slate-200-rgb) / 0.8);
-  background: rgb(var(--slate-100-rgb) / 0.8);
-  color: hsl(var(--foreground));
+  border-color: var(--edgeever-theme-code-block-border, rgb(var(--slate-200-rgb) / 0.8));
+  background: var(--edgeever-theme-code-block-background, rgb(var(--slate-100-rgb) / 0.8));
+  color: var(--edgeever-theme-code-block-text, hsl(var(--foreground)));
 }
 
 :root.dark .ProseMirror .edgeever-mermaid-preview {
@@ -2480,7 +3145,10 @@ textarea {
 
 :root.dark .markdown-content h1,
 :root.dark .markdown-content h2,
-:root.dark .markdown-content h3 {
+:root.dark .markdown-content h3,
+:root.dark .markdown-content h4,
+:root.dark .markdown-content h5,
+:root.dark .markdown-content h6 {
   color: hsl(var(--foreground));
 }
 
@@ -2490,9 +3158,9 @@ textarea {
 }
 
 :root.dark .markdown-content pre {
-  background-color: rgb(var(--slate-100-rgb) / 0.8);
-  border-color: rgb(var(--slate-200-rgb) / 0.8);
-  color: hsl(var(--foreground));
+  background-color: var(--edgeever-theme-code-block-background, rgb(var(--slate-100-rgb) / 0.8));
+  border-color: var(--edgeever-theme-code-block-border, rgb(var(--slate-200-rgb) / 0.8));
+  color: var(--edgeever-theme-code-block-text, hsl(var(--foreground)));
 }
 
 .edgeever-mermaid-viewer .yarl__toolbar {
@@ -2564,10 +3232,6 @@ textarea {
     height: 2.75rem;
     flex-basis: 2.75rem;
   }
-
-  .ProseMirror .edgeever-mermaid-preview {
-    padding-top: 4rem;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2586,8 +3250,16 @@ textarea {
   }
 }
 
-:root.dark .markdown-content code {
-  background-color: rgb(var(--brand-green-rgb) / 0.1);
-  border-color: rgb(var(--brand-green-rgb) / 0.28);
-  color: var(--brand-green-text);
+/* Custom notebook colors remain legible in both sidebar themes. */
+.notebook-custom-color { color: var(--notebook-color-light); }
+.notebook-inverted-icon {
+  color: #fff;
+  background-color: var(--notebook-color-light);
+  border-radius: 5px;
+  padding: 4px;
 }
+.notebook-inverted-row-selected {
+  outline: 2px solid rgba(255, 255, 255, 0.9);
+  outline-offset: -3px;
+}
+:root.dark .notebook-custom-color { color: var(--notebook-color-dark); }

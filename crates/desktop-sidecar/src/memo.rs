@@ -1,6 +1,8 @@
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
+use crate::note_summary::note_list_metadata;
+use crate::sync::resolve_active_notebook_id;
 use crate::{
     bool_param, content_hash, enqueue_change, markdown_doc, memo_remap_base_key, now_id,
     resolve_remapped_memo_base, string_param, tags_from_json,
@@ -8,7 +10,8 @@ use crate::{
 
 fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let tags: String = row.get("tags_json")?;
-    Ok(json!({
+    let markdown: String = row.get("content_markdown")?;
+    let mut summary = json!({
         "id": row.get::<_, String>("id")?,
         "notebookId": row.get::<_, String>("notebook_id")?,
         "title": row.get::<_, Option<String>>("title")?,
@@ -21,7 +24,12 @@ fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "createdAt": row.get::<_, String>("created_at")?,
         "updatedAt": row.get::<_, String>("updated_at")?,
         "deletedAt": row.get::<_, Option<String>>("deleted_at")?,
-    }))
+    });
+    let metadata = note_list_metadata(&markdown);
+    if let (Some(summary), Some(metadata)) = (summary.as_object_mut(), metadata.as_object()) {
+        summary.extend(metadata.clone());
+    }
+    Ok(summary)
 }
 
 pub(crate) fn memo_value(
@@ -32,7 +40,7 @@ pub(crate) fn memo_value(
     let mut statement = database.prepare(
         "SELECT m.id, m.notebook_id, m.title, m.excerpt, m.tags_json, m.is_pinned, m.is_archived, m.is_deleted,
                 m.source_memo_ids, m.merge_source_count, m.merged_into_memo_id, m.created_at, m.updated_at, m.deleted_at,
-                c.content_json, c.content_markdown, c.content_text, c.content_hash, c.revision
+                c.content_json, c.content_markdown, c.content_text, c.content_hash, c.revision, c.shared_table_revision
            FROM memos m JOIN memo_contents c ON c.memo_id = m.id
           WHERE m.id = ?1 AND (?2 OR m.is_deleted = 0)",
     ).map_err(|e| e.to_string())?;
@@ -45,7 +53,7 @@ pub(crate) fn memo_value(
             "title": row.get::<_, Option<String>>("title")?, "excerpt": row.get::<_, String>("excerpt")?,
             "tags": tags_from_json(&tags), "isPinned": row.get::<_, i64>("is_pinned")? != 0,
             "isArchived": row.get::<_, i64>("is_archived")? != 0, "isDeleted": row.get::<_, i64>("is_deleted")? != 0,
-            "revision": row.get::<_, i64>("revision")?, "createdAt": row.get::<_, String>("created_at")?,
+            "revision": row.get::<_, i64>("revision")?, "sharedTableRevision": row.get::<_, Option<i64>>("shared_table_revision")?, "createdAt": row.get::<_, String>("created_at")?,
             "updatedAt": row.get::<_, String>("updated_at")?, "deletedAt": row.get::<_, Option<String>>("deleted_at")?,
             "contentJson": serde_json::from_str::<Value>(&content_json).unwrap_or_else(|_| json!({"type":"doc","content":[]})),
             "contentMarkdown": row.get::<_, String>("content_markdown")?, "contentText": row.get::<_, String>("content_text")?,
@@ -217,6 +225,13 @@ pub(crate) fn empty_trash(database: &Connection) -> Result<Value, String> {
     let tx = database
         .unchecked_transaction()
         .map_err(|e| e.to_string())?;
+    let memo_ids: Vec<String> = tx
+        .prepare("SELECT id FROM memos WHERE is_deleted = 1")
+        .map_err(|e| e.to_string())?
+        .query_map([], |row| row.get(0))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
     tx.execute(
         "DELETE FROM resources WHERE memo_id IN (SELECT id FROM memos WHERE is_deleted = 1)",
         [],
@@ -226,7 +241,12 @@ pub(crate) fn empty_trash(database: &Connection) -> Result<Value, String> {
         .execute("DELETE FROM memos WHERE is_deleted = 1", [])
         .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
-    enqueue_change(database, "memo.emptyTrash", "trash", &json!({}))?;
+    enqueue_change(
+        database,
+        "memo.emptyTrash",
+        "trash",
+        &json!({ "memoIds": memo_ids }),
+    )?;
     Ok(json!({ "ok": true, "deleted": deleted }))
 }
 
@@ -263,6 +283,17 @@ pub(crate) fn merge_memos(database: &Connection, params: &Value) -> Result<Value
     if ids.len() < 2 {
         return Err("At least two memos are required to merge".to_owned());
     }
+    let prepared = params.get("preparedContent");
+    let snapshots = match prepared {
+        Some(content) => Some(
+            content
+                .get("sources")
+                .and_then(Value::as_array)
+                .filter(|sources| sources.len() == ids.len())
+                .ok_or_else(|| "Missing source snapshots for merge".to_owned())?,
+        ),
+        None => None,
+    };
     let target_notebook = params
         .get("notebookId")
         .and_then(Value::as_str)
@@ -271,18 +302,55 @@ pub(crate) fn merge_memos(database: &Connection, params: &Value) -> Result<Value
     let mut titles = Vec::new();
     let mut markdowns = Vec::new();
     let mut tags = Vec::<String>::new();
-    for id in &ids {
-        let row = database.query_row("SELECT m.title, m.notebook_id, c.content_markdown, m.tags_json, c.content_text, c.content_json FROM memos m JOIN memo_contents c ON c.memo_id = m.id WHERE m.id = ?1 AND m.is_deleted = 0", [id], |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?))).map_err(|e| e.to_string())?;
-        if first_notebook_id.is_none() {
-            first_notebook_id = Some(row.1);
+    let tx = database
+        .unchecked_transaction()
+        .map_err(|e| e.to_string())?;
+    for (index, id) in ids.iter().enumerate() {
+        let (title, notebook_id, markdown, tags_json, content_text, content_json, revision, hash) =
+            tx.query_row(
+                "SELECT m.title, m.notebook_id, c.content_markdown, m.tags_json,
+                        c.content_text, c.content_json, c.revision, c.content_hash
+                   FROM memos m JOIN memo_contents c ON c.memo_id = m.id
+                  WHERE m.id = ?1 AND m.is_deleted = 0",
+                [id],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, String>(7)?,
+                    ))
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        if let Some(snapshots) = snapshots {
+            let snapshot = &snapshots[index];
+            if snapshot.get("id").and_then(Value::as_str) != Some(id.as_str())
+                || snapshot.get("revision").and_then(Value::as_i64) != Some(revision)
+                || snapshot.get("contentHash").and_then(Value::as_str) != Some(hash.as_str())
+            {
+                return Err("A source note changed while merging. Please try again.".to_owned());
+            }
+        } else {
+            markdowns.push(resolve_sidecar_merge_markdown(
+                &markdown,
+                &content_text,
+                &content_json,
+            )?);
         }
-        if let Some(title) = row.0 {
+        if first_notebook_id.is_none() {
+            first_notebook_id = Some(notebook_id);
+        }
+        if let Some(title) = title {
             if !title.trim().is_empty() {
                 titles.push(title);
             }
         }
-        markdowns.push(resolve_sidecar_merge_markdown(&row.2, &row.4, &row.5)?);
-        let memo_tags: Vec<String> = serde_json::from_str(&row.3).unwrap_or_default();
+        let memo_tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
         tags.extend(memo_tags);
     }
     let notebook_id = target_notebook.or(first_notebook_id).unwrap_or_default();
@@ -298,28 +366,62 @@ pub(crate) fn merge_memos(database: &Connection, params: &Value) -> Result<Value
         .unwrap_or_default();
     tags.sort();
     tags.dedup();
-    let markdown = markdowns.join("\n\n---\n\n");
-    let content_json = markdown_doc(&markdown);
-    let content_json_text = content_json.to_string();
-    let content_text = markdown.lines().collect::<Vec<_>>().join(" ");
+    let (content_json_text, markdown, content_text) = if let Some(prepared) = prepared {
+        let doc = prepared
+            .get("contentJson")
+            .filter(|doc| {
+                doc.get("type").and_then(Value::as_str) == Some("doc")
+                    && doc
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|nodes| !nodes.is_empty())
+            })
+            .ok_or_else(|| "Invalid prepared merge document".to_owned())?;
+        (
+            doc.to_string(),
+            string_param(prepared, "contentMarkdown")?,
+            string_param(prepared, "contentText")?,
+        )
+    } else {
+        let markdown = markdowns.join("\n\n<!-- edgeever:merge-divider -->\n\n---\n\n");
+        let mut content = Vec::new();
+        for (index, section) in markdowns.iter().enumerate() {
+            if index > 0 {
+                content.push(json!({ "type": "edgeeverMergeDivider" }));
+            }
+            if let Some(nodes) = markdown_doc(section)
+                .get("content")
+                .and_then(Value::as_array)
+            {
+                content.extend(nodes.iter().cloned());
+            }
+        }
+        let content_text = markdowns
+            .iter()
+            .flat_map(|section| section.lines())
+            .collect::<Vec<_>>()
+            .join(" ");
+        (
+            json!({ "type": "doc", "content": content }).to_string(),
+            markdown,
+            content_text,
+        )
+    };
     let id = now_id("memo_local");
     let source_ids = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_owned());
-    let tx = database
-        .unchecked_transaction()
-        .map_err(|e| e.to_string())?;
     tx.execute("INSERT INTO memos (id, notebook_id, title, excerpt, tags_json, source_memo_ids, merge_source_count, created_by, updated_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'desktop', 'desktop')", rusqlite::params![id, notebook_id, if title.is_empty() { None } else { Some(title.clone()) }, content_text.chars().take(180).collect::<String>(), serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_owned()), source_ids, ids.len() as i64]).map_err(|e| e.to_string())?;
     tx.execute("INSERT INTO memo_contents (memo_id, content_json, content_markdown, content_text, content_hash) VALUES (?1, ?2, ?3, ?4, ?5)", rusqlite::params![id, content_json_text, markdown, content_text, content_hash(&markdown, &content_json_text)]).map_err(|e| e.to_string())?;
     for source_id in &ids {
         tx.execute("UPDATE memos SET is_deleted = 1, deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), merged_into_memo_id = ?1, merged_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?2", rusqlite::params![id, source_id]).map_err(|e| e.to_string())?;
         tx.execute("UPDATE resources SET original_memo_id = COALESCE(original_memo_id, memo_id), memo_id = ?1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE memo_id = ?2", rusqlite::params![id, source_id]).map_err(|e| e.to_string())?;
     }
-    tx.commit().map_err(|e| e.to_string())?;
     enqueue_change(
-        database,
+        &tx,
         "memo.merge",
         &id,
         &json!({ "memoIds": ids, "notebookId": notebook_id, "title": title, "temporaryId": id }),
     )?;
+    tx.commit().map_err(|e| e.to_string())?;
     memo_value(database, &id, true).map(|memo| json!({ "memo": memo }))
 }
 
@@ -412,13 +514,19 @@ pub(crate) fn list_memos(database: &Connection, params: &Value) -> Result<Value,
         Some("untagged") => " AND json_array_length(m.tags_json) = 0",
         _ => "",
     };
+    let pinned_order = if trash { "" } else { "m.is_pinned DESC, " };
     let order = match params.get("sort").and_then(Value::as_str) {
+        Some("updated-asc") => "m.updated_at ASC, m.id ASC",
         Some("created-desc") => "m.created_at DESC, m.id DESC",
+        Some("created-asc") => "m.created_at ASC, m.id ASC",
         Some("title-asc") => {
             "COALESCE(m.title, m.excerpt) COLLATE NOCASE ASC, m.updated_at DESC, m.id DESC"
         }
+        Some("title-desc") => {
+            "COALESCE(m.title, m.excerpt) COLLATE NOCASE DESC, m.updated_at DESC, m.id DESC"
+        }
         _ if trash => "m.deleted_at DESC, m.id DESC",
-        _ => "m.is_pinned DESC, m.updated_at DESC, m.id DESC",
+        _ => "m.updated_at DESC, m.id DESC",
     };
     let limit = params
         .get("limit")
@@ -431,7 +539,7 @@ pub(crate) fn list_memos(database: &Connection, params: &Value) -> Result<Value,
         .unwrap_or(0)
         .max(0);
     let where_clause = format!(
-        "m.is_deleted = ?1 AND (?2 = '' OR lower(COALESCE(m.title, '') || ' ' || m.excerpt || ' ' || c.content_text || ' ' || m.tags_json) LIKE '%' || lower(?2) || '%')
+        "m.is_deleted = ?1 AND (?2 = '' OR lower(COALESCE(NULLIF(m.title, ''), '无标题笔记') || ' ' || m.excerpt || ' ' || c.content_text || ' ' || m.tags_json) LIKE '%' || lower(?2) || '%')
             AND (?3 IS NULL OR m.notebook_id = ?3)
             AND (?4 = '[]' OR m.notebook_id IN (SELECT value FROM json_each(?4)))
             AND (?5 = '' OR EXISTS (
@@ -440,10 +548,10 @@ pub(crate) fn list_memos(database: &Connection, params: &Value) -> Result<Value,
             )){filter}"
     );
     let query = format!("SELECT m.id, m.notebook_id, m.title, m.excerpt, m.tags_json, m.is_pinned, m.is_archived, m.is_deleted,
-                c.revision, m.created_at, m.updated_at, m.deleted_at
+                c.revision, m.created_at, m.updated_at, m.deleted_at, c.content_markdown
            FROM memos m JOIN memo_contents c ON c.memo_id = m.id
           WHERE {where_clause}
-          ORDER BY {order} LIMIT ?6 OFFSET ?7");
+          ORDER BY {pinned_order}{order} LIMIT ?6 OFFSET ?7");
     let mut statement = database.prepare(&query).map_err(|e| e.to_string())?;
     let rows = statement
         .query_map(
@@ -528,7 +636,7 @@ pub(crate) fn create_memo(database: &Connection, params: &Value) -> Result<Value
 
 pub(crate) fn update_memo(database: &Connection, params: &Value) -> Result<Value, String> {
     let memo_id = string_param(params, "memoId")?;
-    let previous = memo_value(database, &memo_id, true)?;
+    let mut previous = memo_value(database, &memo_id, true)?;
     let requested_revision = params
         .get("expectedRevision")
         .and_then(Value::as_i64)
@@ -581,6 +689,40 @@ pub(crate) fn update_memo(database: &Connection, params: &Value) -> Result<Value
     let tx = database
         .unchecked_transaction()
         .map_err(|e| e.to_string())?;
+    let guarded = params.get("expectedLocalSnapshot");
+    if let Some(expected) = guarded {
+        previous = memo_value(&tx, &memo_id, true)?;
+        let fields = [
+            "revision",
+            "contentHash",
+            "title",
+            "tags",
+            "contentMarkdown",
+            "contentJson",
+        ];
+        if previous
+            .get("isDeleted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || fields
+                .iter()
+                .any(|key| expected.get(*key).is_none() || previous.get(*key) != expected.get(*key))
+        {
+            return Err(
+                "NOTE_CONFLICT: The note changed locally. Read it again before editing.".to_owned(),
+            );
+        }
+        let conflicts: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM _edgeever_sidecar_outbox WHERE entity_id = ?1 AND status = 'conflict'",
+            [&memo_id], |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        if conflicts > 0 {
+            return Err(
+                "NOTE_CONFLICT: Resolve the note's sync conflict before editing from a plugin."
+                    .to_owned(),
+            );
+        }
+    }
     insert_revision(&tx, &previous, "desktop")?;
     let changed = tx.execute("UPDATE memos SET title = ?2, excerpt = ?3, tags_json = ?4, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), updated_by = 'desktop' WHERE id = ?1 AND is_deleted = 0", rusqlite::params![memo_id, if title.is_empty() { None } else { Some(title) }, text.chars().take(180).collect::<String>(), tags.to_string()]).map_err(|e| e.to_string())?;
     if changed == 0 {
@@ -590,19 +732,23 @@ pub(crate) fn update_memo(database: &Connection, params: &Value) -> Result<Value
     // local autosaves. Advancing it here makes several saves on one device
     // look newer than the cloud and produces a false revision conflict once
     // the coalesced outbox item is synced.
-    tx.execute("UPDATE memo_contents SET content_json = ?2, content_markdown = ?3, content_text = ?4, content_hash = ?5, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE memo_id = ?1", rusqlite::params![memo_id, content_json_text, markdown, text, hash]).map_err(|e| e.to_string())?;
+    tx.execute("UPDATE memo_contents SET content_json = ?2, content_markdown = ?3, content_text = ?4, content_hash = ?5, shared_table_revision = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE memo_id = ?1", rusqlite::params![memo_id, content_json_text, markdown, text, hash]).map_err(|e| e.to_string())?;
+    let payload = json!({
+        "memoId": memo_id, "expectedRevision": expected_revision,
+        "expectedContentHash": expected_content_hash,
+        "title": params.get("title").and_then(Value::as_str).unwrap_or(""),
+        "contentJson": content_json, "contentMarkdown": markdown, "tags": tags,
+        "tableBase": params.get("tableBase")
+    });
+    // Plugin edits commit the memo, history and outbox together. Ordinary editor
+    // writes retain their established behavior.
+    if guarded.is_some() {
+        enqueue_change(&tx, "memo.update", &memo_id, &payload)?;
+    }
     tx.commit().map_err(|e| e.to_string())?;
-    enqueue_change(
-        database,
-        "memo.update",
-        &memo_id,
-        &json!({
-            "memoId": memo_id, "expectedRevision": expected_revision,
-            "expectedContentHash": expected_content_hash,
-            "title": params.get("title").and_then(Value::as_str).unwrap_or(""), "contentJson": content_json,
-            "contentMarkdown": markdown, "tags": tags
-        }),
-    )?;
+    if guarded.is_none() {
+        enqueue_change(database, "memo.update", &memo_id, &payload)?;
+    }
     if consumed_remap_base {
         database
             .execute(
@@ -616,6 +762,39 @@ pub(crate) fn update_memo(database: &Connection, params: &Value) -> Result<Value
 
 pub(crate) fn delete_memo(database: &Connection, params: &Value) -> Result<Value, String> {
     let memo_id = string_param(params, "memoId")?;
+    if bool_param(params, "cancelPendingCreate", false) {
+        if !bool_param(params, "permanent", false) || !memo_id.starts_with("memo_local_") {
+            return Err("Only an unsynced local memo can be cancelled".to_owned());
+        }
+        let tx = database
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        let pending_create: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM _edgeever_sidecar_outbox WHERE kind = 'memo.create' AND entity_id = ?1 AND status = 'pending'",
+            [&memo_id],
+            |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        let other_changes: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM _edgeever_sidecar_outbox WHERE entity_id = ?1 AND kind <> 'memo.create'",
+            [&memo_id],
+            |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        if pending_create != 1 || other_changes != 0 {
+            return Err("Local memo cannot be cancelled after synchronization started".to_owned());
+        }
+        let deleted = tx
+            .execute("DELETE FROM memos WHERE id = ?1", [&memo_id])
+            .map_err(|e| e.to_string())?;
+        if deleted != 1 {
+            return Err("Local memo no longer exists".to_owned());
+        }
+        tx.execute(
+            "DELETE FROM _edgeever_sidecar_outbox WHERE kind = 'memo.create' AND entity_id = ?1 AND status = 'pending'",
+            [&memo_id],
+        ).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        return Ok(json!({ "ok": true }));
+    }
     if bool_param(params, "permanent", false) {
         database
             .execute("DELETE FROM memos WHERE id = ?1", [&memo_id])
@@ -634,16 +813,25 @@ pub(crate) fn delete_memo(database: &Connection, params: &Value) -> Result<Value
 
 pub(crate) fn restore_memo(database: &Connection, params: &Value) -> Result<Value, String> {
     let memo_id = string_param(params, "memoId")?;
-    let changed = database.execute("UPDATE memos SET is_deleted = 0, deleted_at = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?1", [&memo_id]).map_err(|e| e.to_string())?;
-    if changed == 0 {
-        return Err(format!("Memo not found: {memo_id}"));
-    }
-    enqueue_change(
-        database,
-        "memo.restore",
-        &memo_id,
-        &json!({ "memoId": memo_id }),
-    )?;
+    let tx = database
+        .unchecked_transaction()
+        .map_err(|e| e.to_string())?;
+    let original_notebook_id: String = tx
+        .query_row(
+            "SELECT notebook_id FROM memos WHERE id = ?1",
+            [&memo_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let notebook_id = resolve_active_notebook_id(&tx, &original_notebook_id)?;
+    tx.execute(
+        "UPDATE memos SET notebook_id = ?1, is_deleted = 0, deleted_at = NULL,
+         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?2",
+        rusqlite::params![notebook_id, memo_id],
+    )
+    .map_err(|e| e.to_string())?;
+    enqueue_change(&tx, "memo.restore", &memo_id, &json!({ "memoId": memo_id }))?;
+    tx.commit().map_err(|e| e.to_string())?;
     memo_value(database, &memo_id, true)
 }
 
@@ -684,7 +872,7 @@ pub(crate) fn restore_memo_revision(
         .map_err(|e| e.to_string())?;
     insert_revision(&tx, &current, "desktop")?;
     tx.execute("UPDATE memos SET title = ?2, excerpt = ?3, tags_json = ?4, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), updated_by = 'desktop' WHERE id = ?1", rusqlite::params![memo_id, if title.is_empty() { None } else { Some(title.clone()) }, text.chars().take(180).collect::<String>(), tags.to_string()]).map_err(|e| e.to_string())?;
-    tx.execute("UPDATE memo_contents SET content_json = ?2, content_markdown = ?3, content_text = ?4, content_hash = ?5, revision = ?6, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE memo_id = ?1", rusqlite::params![memo_id, content_json_text, markdown, text, hash, next_revision]).map_err(|e| e.to_string())?;
+    tx.execute("UPDATE memo_contents SET content_json = ?2, content_markdown = ?3, content_text = ?4, content_hash = ?5, revision = ?6, shared_table_revision = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE memo_id = ?1", rusqlite::params![memo_id, content_json_text, markdown, text, hash, next_revision]).map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     enqueue_change(
         database,

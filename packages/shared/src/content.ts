@@ -3,17 +3,23 @@ import {
   createEdgeEverDocumentExtensions,
   type CreateEdgeEverDocumentExtensionsOptions,
 } from "./document-extensions";
-import { MergeDivider, MERGE_DIVIDER_NODE_TYPE } from "./merge-divider";
-import { PdfAttachment, PDF_ATTACHMENT_NODE_TYPE, upgradeStandalonePdfLinks } from "./pdf-attachment";
-import { FileAttachment, FILE_ATTACHMENT_NODE_TYPE, upgradeStandaloneFileLinks } from "./file-attachment";
+import { MERGE_DIVIDER_NODE_TYPE } from "./merge-divider";
+import { DEFAULT_MEMO_TITLE } from "./memo-title";
+import { PDF_ATTACHMENT_NODE_TYPE, upgradeStandalonePdfLinks } from "./pdf-attachment";
+import { FILE_ATTACHMENT_NODE_TYPE, upgradeStandaloneFileLinks } from "./file-attachment";
 import {
   BLOCK_MATH_NODE_TYPE,
   createEdgeEverMarkdownMathematics,
   INLINE_MATH_NODE_TYPE,
 } from "./mathematics-markdown";
 import { projectNativeUnknownContentForMarkdown } from "./mobile-content-compatibility";
-import { PluginEmbed, PLUGIN_EMBED_NODE_TYPE } from "./plugin-embed";
-import { ImageGallery, IMAGE_GALLERY_NODE_TYPE, normalizeImageGalleries } from "./image-gallery";
+import { PLUGIN_EMBED_NODE_TYPE } from "./plugin-embed";
+import { NEW_IMAGE_WIDTH_PERCENT, parseImageWidth } from "./image-display";
+import { IMAGE_GALLERY_NODE_TYPE, groupConsecutiveImagesIntoGalleries, normalizeImageGalleries, prepareImageListsForMarkdown } from "./image-gallery";
+import { EMPTY_EXTERNAL_LINK_NODE_TYPE } from "./empty-external-link";
+import { FRONT_MATTER_LANGUAGE, createFrontMatterNode, getFrontMatterSource, splitMarkdownFrontMatter } from "./front-matter";
+import { splitMarkdownParseChunks } from "./markdown-block-start";
+import { createEdgeEverMarked } from "./markdown-options";
 
 export { PluginEmbed, PLUGIN_EMBED_NODE_TYPE, pluginEmbedToMarkdown, normalizePluginEmbedAttributes } from "./plugin-embed";
 export type { PluginEmbedAttributes } from "./plugin-embed";
@@ -73,7 +79,12 @@ export type TiptapDoc = {
   content: TiptapNode[];
 };
 
-export const DEFAULT_MEMO_TITLE = "无标题笔记";
+export {
+  DEFAULT_MEMO_TITLE,
+  formatMemoCreatedAtLabel,
+  getMemoDisplayTitle,
+  getMemoDisplayTitleWithCreatedAt,
+} from "./memo-title";
 
 export const resolveMergedMemoTitle = (
   inputTitle: string | null | undefined,
@@ -99,6 +110,7 @@ export const emptyDoc = (): TiptapDoc => ({
 export const createEdgeEverMarkdownManager = (
   options: CreateEdgeEverDocumentExtensionsOptions,
 ) => new MarkdownManager({
+  marked: createEdgeEverMarked(),
   extensions: createEdgeEverDocumentExtensions({
     ...options,
     markdown: true,
@@ -125,13 +137,39 @@ const expandExtraBlankLinesForParse = (markdown: string) =>
     return segment.replace(/\n{3,}/g, (run) => "\n\n".repeat(run.length - 1));
   }).join("");
 
+const withDefaultImageWidths = (node: TiptapNode): TiptapNode => {
+  const content = node.content?.map((child) => (
+    child.type === "text" ? child : withDefaultImageWidths(child)
+  ));
+  const next = content ? { ...node, content } : node;
+  if (next.type !== "image" || parseImageWidth(next.attrs?.width) != null) return next;
+  return { ...next, attrs: { ...next.attrs, width: NEW_IMAGE_WIDTH_PERCENT } };
+};
+
+// Long notes are split into pieces. marked otherwise copies the rest of the
+// note after every paragraph, and that copy blocks the single-threaded server.
+const parseMarkdownBody = (markdown: string): TiptapNode[] => {
+  const chunks = splitMarkdownParseChunks(markdown);
+  if (chunks.length <= 1) {
+    return (markdownManager.parse(markdown) as TiptapDoc).content ?? [];
+  }
+  return chunks.flatMap((chunk) => (markdownManager.parse(chunk) as TiptapDoc).content ?? []);
+};
+
 export const markdownToDoc = (markdown: string): TiptapDoc => {
   const normalized = markdown.replace(/\r\n?/g, "\n");
   if (!normalized) {
     return emptyDoc();
   }
 
-  return markdownManager.parse(expandExtraBlankLinesForParse(normalized)) as TiptapDoc;
+  const header = splitMarkdownFrontMatter(normalized);
+  const content = parseMarkdownBody(expandExtraBlankLinesForParse(header?.body ?? normalized));
+  return {
+    type: "doc",
+    content: [...(header ? [createFrontMatterNode(header.source)] : []),
+      ...groupConsecutiveImagesIntoGalleries(content.map(withDefaultImageWidths)),
+      ...(header && !content.length ? [{ type: "paragraph" }] : [])],
+  };
 };
 
 const docContainsNodeType = (doc: TiptapDoc, nodeType: string): boolean => {
@@ -140,6 +178,34 @@ const docContainsNodeType = (doc: TiptapDoc, nodeType: string): boolean => {
   );
 
   return visit(doc.content);
+};
+
+/** Upgrade only explicit math fences in older JSON, retaining rich-only content. */
+const upgradeMathCodeFences = (doc: TiptapDoc): TiptapDoc => {
+  const visit = (node: TiptapNode): TiptapNode => {
+    if (node.type === "codeBlock" && node.attrs?.language === "math"
+      && node.content?.every((child) => child.type === "text")) {
+      const latex = node.content.map((child) => (child as TiptapTextNode).text).join("").trim();
+      if (latex) return { type: BLOCK_MATH_NODE_TYPE, attrs: { latex } };
+    }
+    if (!node.content) return node;
+    const content = node.content.map(visit);
+    return content.some((child, index) => child !== node.content?.[index]) ? { ...node, content } : node;
+  };
+  const content = doc.content.map(visit);
+  return content.some((node, index) => node !== doc.content[index]) ? { ...doc, content } : doc;
+};
+
+// Older desktop writes stored each nonblank Markdown line as a literal paragraph.
+// Match that exact shape before treating rules or images as omitted formatting.
+const isLegacyDesktopLineDocument = (doc: TiptapDoc, markdown: string) => {
+  const lines = markdown.split(/\r?\n/).filter((line) => line.trim());
+  return lines.length === doc.content.length && doc.content.every((node, index) => {
+    const text = node.content?.[0];
+    return node.type === "paragraph" && Object.keys(node).length === 2
+      && node.content?.length === 1 && text?.type === "text"
+      && Object.keys(text).length === 2 && "text" in text && text.text === lines[index];
+  });
 };
 
 /**
@@ -153,10 +219,11 @@ export const resolveMemoContentDoc = (
   contentMarkdown: string | null | undefined
 ): TiptapDoc => {
   const currentDoc = contentJson && Array.isArray(contentJson.content)
-    ? normalizeImageGalleries(
+    ? upgradeMathCodeFences(normalizeImageGalleries(
         upgradeStandaloneFileLinks(upgradeStandalonePdfLinks(upgradeLegacyAttachmentLinks(contentJson))),
-      )
+      ))
     : emptyDoc();
+  if (getFrontMatterSource(currentDoc) !== null) return currentDoc;
   if (
     !contentMarkdown?.trim() ||
     docContainsNodeType(currentDoc, "table") ||
@@ -169,12 +236,17 @@ export const resolveMemoContentDoc = (
     docContainsNodeType(currentDoc, INLINE_MATH_NODE_TYPE)
     || docContainsNodeType(currentDoc, PDF_ATTACHMENT_NODE_TYPE)
     || docContainsNodeType(currentDoc, FILE_ATTACHMENT_NODE_TYPE)
+    || docContainsNodeType(currentDoc, EMPTY_EXTERNAL_LINK_NODE_TYPE)
     || docContainsNodeType(currentDoc, "details")
   ) {
     return currentDoc;
   }
 
   const markdownDoc = markdownToDoc(contentMarkdown);
+  const properties = getFrontMatterSource(markdownDoc);
+  if (properties !== null) {
+    return !docToText(currentDoc) ? markdownDoc : { ...currentDoc, content: [createFrontMatterNode(properties), ...currentDoc.content] };
+  }
   // Some older saves left an empty JSON document behind while retaining the
   // real body in Markdown. Treat that as a compatibility case too; otherwise
   // the editor can show the Markdown body while list excerpts see an empty
@@ -185,7 +257,10 @@ export const resolveMemoContentDoc = (
     || docContainsNodeType(markdownDoc, MERGE_DIVIDER_NODE_TYPE)
     || docContainsNodeType(markdownDoc, BLOCK_MATH_NODE_TYPE)
     || docContainsNodeType(markdownDoc, INLINE_MATH_NODE_TYPE)
+    || docContainsNodeType(markdownDoc, EMPTY_EXTERNAL_LINK_NODE_TYPE)
     || docContainsNodeType(markdownDoc, "details")
+    || ((docContainsNodeType(markdownDoc, "horizontalRule") || docContainsNodeType(markdownDoc, "image"))
+      && isLegacyDesktopLineDocument(currentDoc, contentMarkdown))
     || !docToText(currentDoc)
     ? markdownDoc
     : currentDoc;
@@ -240,6 +315,8 @@ export const docToText = (doc: unknown): string => {
     }
 
     const current = node as { type?: unknown; text?: unknown; attrs?: Record<string, unknown>; content?: unknown };
+
+    if (current.type === "codeBlock" && current.attrs?.language === FRONT_MATTER_LANGUAGE) return;
 
     if (typeof current.text === "string") {
       pieces.push(current.text);
@@ -308,6 +385,8 @@ export const countMemoCharacters = (doc: unknown): number => {
 
     const current = node as { type?: unknown; text?: unknown; attrs?: Record<string, unknown>; content?: unknown };
 
+    if (current.type === "codeBlock" && current.attrs?.language === FRONT_MATTER_LANGUAGE) return;
+
     if (typeof current.text === "string") {
       pieces.push(current.text);
     }
@@ -343,12 +422,15 @@ export const docToMarkdown = (doc: unknown): string => {
     return "";
   }
 
-  const serializableDoc = protectLiteralDollarPairs(projectNativeUnknownContentForMarkdown(
-    stripEditorOnlyNodes(doc) as TiptapDoc
-  ));
-  return markdownManager
+  const properties = getFrontMatterSource(doc as TiptapDoc);
+  const body = properties === null ? doc : { ...doc, content: root.content.slice(1) };
+  const serializableDoc = protectLiteralDollarPairs(prepareImageListsForMarkdown(projectNativeUnknownContentForMarkdown(
+    stripEditorOnlyNodes(body) as TiptapDoc
+  )));
+  const markdown = markdownManager
     .serialize(serializableDoc as Parameters<typeof markdownManager.serialize>[0])
     .replaceAll(LITERAL_DOLLAR_PLACEHOLDER, "\\$");
+  return properties === null ? markdown : `---\n${properties}\n---\n\n${markdown}`;
 };
 
 const LITERAL_DOLLAR_PLACEHOLDER = "\uE000edgeever-dollar\uE001";
@@ -359,7 +441,9 @@ const protectLiteralDollarPairs = (value: unknown): unknown => {
     return value;
   }
 
-  const node = value as { type?: unknown; text?: unknown; content?: unknown };
+  const node = value as { type?: unknown; text?: unknown; content?: unknown; marks?: Array<{ type?: string }> };
+  // Markdown does not interpret escapes inside code; adding them changes the source.
+  if (node.type === "codeBlock" || node.marks?.some((mark) => mark.type === "code")) return value;
   if (node.type === "text" && typeof node.text === "string") {
     const dollarCount = Array.from(node.text).filter((character) => character === "$").length;
     return dollarCount >= 2

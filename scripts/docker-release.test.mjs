@@ -58,6 +58,7 @@ describe("Docker release contract", () => {
       dockerfile.indexOf("FROM oven/bun:1.3.14-alpine AS runtime"),
     );
     const packageMetadata = JSON.parse(readProjectFile("package.json"));
+    expect(dockerfile).toContain("FROM --platform=$BUILDPLATFORM oven/bun:1.3.14-alpine AS manifests");
     expect(dockerfile).toContain("FROM oven/bun:1.3.14-alpine AS runtime");
     expect(dockerfile).toContain("COPY patches patches");
     expect(dockerfile).toContain("COPY docs docs");
@@ -78,7 +79,12 @@ describe("Docker release contract", () => {
     expect(packageMetadata.scripts["build:self-hosted"]).toBe(
       "bun build scripts/self-hosted-server.mjs --target=bun --format=esm --outdir=dist/self-hosted --sourcemap=none",
     );
-    expect(dockerfile).toContain("RUN bun run build:web && bun run build:self-hosted");
+    expect(dockerfile).toContain("RUN bun run build:web && bun scripts/precompress-self-hosted-assets.mjs && bun run build:self-hosted");
+    expect(dockerfile).toContain("scripts/prepare-poster-thumbnails.mjs scripts/prepare-poster-thumbnails.d.mts scripts/");
+    expect(dockerfile).toContain("scripts/self-hosted-poster-render-events.mjs");
+    expect(dockerfile).toContain("RUN apk add --no-cache chromium nodejs");
+    expect(dockerfile).toContain("EDGE_EVER_POSTER_CHROME_EXECUTABLE=/usr/bin/chromium");
+    expect(dockerfile).toContain("COPY tests/browser/poster-thumbnail-generator.html tests/browser/poster-thumbnail-generator.ts tests/browser/");
     expect(runtimeStage).toContain(
       "COPY --from=build /app/dist/self-hosted/self-hosted-server.js ./scripts/self-hosted-server.js",
     );
@@ -98,6 +104,11 @@ describe("Docker release contract", () => {
     expect(dockerfile).toContain("HEALTHCHECK");
     expect(dockerfile).toContain("ARG EDGE_EVER_BUILD_ID=unknown");
     expect(dockerfile).toContain("EDGE_EVER_BUILD_ID=${EDGE_EVER_BUILD_ID}");
+    for (const name of ["EDGE_EVER_BUILD_CREATED_AT", "EDGE_EVER_BUILD_TRIGGER", "EDGE_EVER_BUILD_METHOD"]) {
+      // Empty by default so self-built images report unknown build metadata.
+      expect(runtimeStage).toContain(`ARG ${name}=\n`);
+      expect(runtimeStage).toContain(`${name}=\${${name}}`);
+    }
     expect(runtimeStage).toContain('CMD ["bun", "scripts/self-hosted-server.js"]');
     expect(readProjectFile("docs/deploy-docker.md")).toContain(
       'Module not found "scripts/self-hosted-server.mjs"',
@@ -132,9 +143,7 @@ describe("Docker release contract", () => {
     expect(application).toContain(
       "storage: createCloudflareStorageAdapter(env)",
     );
-    expect(selfHosted).toContain(
-      "fetchEdgeEverApp(request, env, executionContext)",
-    );
+    expect(selfHosted).toMatch(/fetchEdgeEverApp\(request, \{\s*\.\.\.env,[\s\S]+?\}, executionContext\)/);
     expect(selfHosted).toContain(
       'await import("../apps/api/src/s3-compatible-storage-adapter.ts")',
     );
@@ -189,10 +198,43 @@ describe("Docker release contract", () => {
     expect(workflow).toContain("test ! -e /app/apps/api");
     expect(workflow).toContain("test ! -e /app/packages");
     expect(workflow).toContain("curl --fail --silent --show-error http://127.0.0.1:8787/");
-    expect(workflow).toContain('docker build --build-arg EDGE_EVER_BUILD_ID="${GITHUB_SHA}"');
+    expect(workflow).toContain('docker build \\\n            --build-arg EDGE_EVER_BUILD_ID="${GITHUB_SHA}"');
     expect(workflow).toContain("EDGE_EVER_BUILD_ID=${{ github.sha }}");
+    expect(workflow).toContain("EDGE_EVER_BUILD_CREATED_AT=${{ steps.image.outputs.created_at }}");
+    expect(workflow).toContain("EDGE_EVER_BUILD_TRIGGER=${{ steps.image.outputs.build_trigger }}");
+    expect(workflow).toContain("EDGE_EVER_BUILD_METHOD=github_actions");
+    expect(workflow).toContain("org.opencontainers.image.created=${{ steps.image.outputs.created_at }}");
+    // Draft releases are prepared by workflow_dispatch with release_tag; published only audits.
+    const resolveTags = workflow.slice(workflow.indexOf("- name: Resolve image tags"), workflow.indexOf("- name: Set up QEMU"));
+    const releaseBranch = resolveTags.slice(resolveTags.indexOf('if [[ -n "${RELEASE_TAG}" ]]'), resolveTags.indexOf("          else\n"));
+    expect(releaseBranch).toContain('echo "build_trigger=github_release"');
+    expect(resolveTags).toContain('if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then\n              build_trigger=main_push');
+    expect(resolveTags).toContain("build_trigger=manual");
+    expect(workflow).toContain("docker build --tag edgeever:ci-default .");
+    expect(workflow).toContain('.buildProvenance == {"trigger": "main_push", "method": "github_actions"}');
+    expect(workflow).toContain('.deployment == {"trigger": "manual", "method": "docker"}');
+    expect(workflow).toContain('.build == "unknown" and .buildCreatedAt == null and .buildProvenance == {"trigger": "unknown", "method": "unknown"}');
+    expect(workflow).toContain('.buildProvenance == {"trigger": $trigger, "method": "github_actions"}');
     expect(workflow).not.toContain("TCR_IMAGE_NAME");
     expect(workflow).not.toContain("TENCENT_TCR_USERNAME");
+    expect(workflow).not.toMatch(/^\s+pull_request:/m);
+
+    const prTestWorkflow = readProjectFile(".github/workflows/docker-test.yml");
+    expect(prTestWorkflow).toMatch(/^\s+pull_request:/m);
+    expect(prTestWorkflow).toContain("permissions:\n  contents: read");
+    expect(prTestWorkflow).toContain("if: github.repository == 'tianma-if/edgeever'");
+    expect(prTestWorkflow).not.toContain(": write");
+    expect(prTestWorkflow).not.toContain("secrets.");
+    expect(prTestWorkflow).not.toContain("ghcr.io");
+
+    const extractContainerTestSteps = (content) => {
+      const stepsStart = content.indexOf("    steps:\n", content.indexOf("  container-test:\n"));
+      const publishStart = content.indexOf("\n  publish:\n", stepsStart);
+      return (publishStart === -1 ? content.slice(stepsStart) : content.slice(stepsStart, publishStart)).trim();
+    };
+    expect(extractContainerTestSteps(prTestWorkflow)).toBe(
+      extractContainerTestSteps(workflow),
+    );
 
     expect(mirrorWorkflow).toContain(
       "name: Build Tencent TCR image through CNB",

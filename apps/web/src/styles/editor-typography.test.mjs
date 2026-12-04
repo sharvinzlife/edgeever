@@ -19,8 +19,8 @@ const declarationsForSelector = (source, selectorSuffix) =>
 
 describe("editor typography contract", () => {
   test("keeps the shared body rhythm compact", () => {
-    expect(MEMO_CONTENT_STYLE.body.lineHeight / MEMO_CONTENT_STYLE.body.fontSize).toBe(1.6);
-    expect(MEMO_CONTENT_STYLE.body.paragraphSpacing).toBe(6);
+    expect(MEMO_CONTENT_STYLE.body.lineHeight / MEMO_CONTENT_STYLE.body.fontSize).toBe(1.625);
+    expect(MEMO_CONTENT_STYLE.body.paragraphSpacing).toBe(8);
   });
 
   test("configures punctuation squeezing and overflow wrapping for body text", () => {
@@ -34,12 +34,18 @@ describe("editor typography contract", () => {
     expect(markdownRules).toMatch(/font-feature-settings\s*:\s*["']chws["']\s*1/);
   });
 
-  test("keeps compact rhythm unless a paper editor theme is selected", () => {
+  test("keeps the native editor and applies account prose instead of paper themes", () => {
     const editorPane = readStyle("../components/EditorPane.tsx");
     const publishLayout = readStyle("./publish-layout.css");
 
-    expect(editorPane).toContain("isPaperEditorTheme(editorTheme)");
-    expect(editorPane).toContain("MEMO_CONTENT_STYLE.body.lineHeight");
+    expect(editorPane).toContain('data-editor-theme="default"');
+    expect(editorPane).toContain("data-note-palette={noteProse.palette}");
+    expect(editorPane).toContain("data-note-heading-style={noteProseStyle.headingStyle}");
+    expect(editorPane).toContain("data-note-quote-style={noteProseStyle.quoteStyle}");
+    expect(editorPane).toContain("data-note-emphasis-style={noteProseStyle.emphasisStyle}");
+    expect(editorPane).toContain("noteProseCssVariables(noteProse)");
+    expect(editorPane).not.toContain("isPaperEditorTheme");
+    expect(editorPane).toContain("MEMO_CONTENT_STYLE.divider");
     expect(publishLayout).toContain('[data-editor-theme="letter"]');
     expect(publishLayout).toContain("[data-paper-theme]");
     expect(publishLayout).not.toContain("[data-publish-layout]");
@@ -50,7 +56,7 @@ describe("editor typography contract", () => {
     const linkRules = declarationsForSelector(globals, ".ProseMirror a");
     const markdownLinkRules = declarationsForSelector(globals, ".markdown-content a");
 
-    expect(linkRules).toMatch(/color\s*:\s*var\(--brand-green-text\)/);
+    expect(linkRules).toMatch(/color\s*:\s*rgb\(var\(--slate-700-rgb\)\)/);
     expect(linkRules).toMatch(/text-decoration\s*:\s*underline/);
     expect(markdownLinkRules).toMatch(/color\s*:\s*var\(--brand-green-text\)/);
     expect(markdownLinkRules).toMatch(/text-decoration\s*:\s*underline/);
@@ -67,6 +73,36 @@ describe("editor typography contract", () => {
     expect(placeholderRules).toMatch(/font-weight\s*:\s*inherit/);
     expect(placeholderRules).toMatch(/line-height\s*:\s*inherit/);
     expect(placeholderRules).toMatch(/color\s*:\s*#a8b5c4/);
+  });
+
+  test("paints bold text with the palette accent", () => {
+    const prose = readStyle("./note-prose.css");
+    const boldRules = declarationsForSelector(prose, ".ProseMirror strong");
+
+    expect(boldRules).toMatch(/color:\s*var\(--note-palette-accent\)/);
+    expect(prose).toMatch(/--note-palette-accent:\s*var\(--note-palette-dark-accent\)\s*!important/);
+    expect(prose).not.toContain('data-note-palette="custom"');
+  });
+
+  test("named palettes recolor links, bold, checked task boxes, and table surfaces while inline code stays neutral", () => {
+    const prose = readStyle("./note-prose.css");
+
+    expect(prose).toMatch(/color:\s*var\(--note-palette-link\)/);
+    expect(prose).toMatch(/color:\s*var\(--note-palette-accent\)/);
+    expect(prose).toMatch(/accent-color:\s*var\(--note-palette-accent\)/);
+    expect(prose).toMatch(/ul\[data-type="taskList"\] li\[data-checked\] > label input/);
+    expect(prose).toMatch(/\.ProseMirror pre code/);
+    expect(prose).toMatch(/background:\s*var\(--note-palette-accent\)/);
+    expect(prose).toMatch(/background:\s*#f9fafb/);
+    const globals = readStyle("./globals.css");
+    expect(declarationsForSelector(globals, ".ProseMirror :not(pre) > code")).toContain("color: #1f2937;");
+    expect(declarationsForSelector(globals, ".ProseMirror :not(pre) > code")).toContain("background: #f3f4f6;");
+    expect(prose).not.toMatch(/--note-palette-code-text/);
+    expect(prose).not.toMatch(/--note-palette-code-bg/);
+    expect(prose).not.toMatch(/--note-palette-text/);
+    expect(prose).not.toMatch(/--note-palette-muted/);
+    expect(prose).not.toMatch(/--note-palette-divider/);
+    expect(prose).not.toMatch(/blockquote/);
   });
 
   test("keeps bold and italic text visible across platform font fallbacks", () => {
@@ -119,6 +155,41 @@ describe("editor typography contract", () => {
     }
   });
 
+  test("lets the system font follow the OS locale for Han glyphs", () => {
+    const globals = readStyle("./globals.css");
+    const mobileEditor = readStyle("./mobile-markdown-editor.css");
+    const systemStack =
+      '-apple-system, BlinkMacSystemFont, "Segoe UI", Inter, ui-sans-serif, system-ui, sans-serif';
+    const regionFaces = ["PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC"];
+    const fontSans = globals.match(/--font-sans:\s*([^;]+);/)?.[1];
+    const systemFamily = globals.match(/--edgeever-system-font-family:\s*([^;]+);/)?.[1];
+
+    expect(fontSans).toBe(systemStack);
+    expect(systemFamily).toBe(systemStack);
+    for (const face of regionFaces) {
+      expect(fontSans).not.toContain(face);
+    }
+
+    const mobileDiagramText = declarationsForSelector(mobileEditor, ".edgeever-mermaid-svg text");
+    expect(mobileDiagramText).toContain("var(--edgeever-system-font-family,");
+    for (const face of regionFaces) {
+      expect(mobileDiagramText).not.toContain(face);
+    }
+  });
+
+  test("uses the local semibold face for Japanese system-font editor headings", () => {
+    const globals = readStyle("./globals.css");
+    const headingRules = declarationsForSelector(globals, ".ProseMirror h1");
+    const japaneseHeadingRules = declarationsForSelector(
+      globals,
+      ':where(html:not([data-editor-body-font]) .edgeever-editor[data-editor-theme="default"] .ProseMirror) h1:lang(ja)',
+    );
+
+    expect(headingRules).toMatch(/font-weight\s*:\s*650\s*;/);
+    expect(japaneseHeadingRules).toContain('font-family: "EdgeEver Japanese Heading", var(--edgeever-system-font-family);');
+    expect(globals).toMatch(/@font-face\s*\{[^}]*font-family:\s*"EdgeEver Japanese Heading";[^}]*src:\s*local\("Yu Gothic UI Semibold"\),\s*local\("YuGothicUI-Semibold"\);[^}]*font-weight:\s*600;/);
+  });
+
   test("does not let preset themes override table geometry", () => {
     const geometryPattern =
       /(?<![\w-])(?:padding|min-width|max-width|min-height|max-height|line-height|table-layout|width|height)(?:-[a-z]+)?\s*:/;
@@ -140,6 +211,39 @@ describe("editor typography contract", () => {
       expect(tableRules).not.toMatch(/--mobile-table-column-width\s*:/);
       expect(tableRules).not.toMatch(/\bborder\s*:/);
     }
+  });
+
+  test("shows borderless H1-H6 level indicators in the left gutter only on the active focused heading", () => {
+    const globals = readStyle("./globals.css");
+    const editorPane = readStyle("../components/EditorPane.tsx");
+    const publicShare = readStyle("../components/PublicSharePage.tsx");
+    const phonePreview = readStyle("../components/EditorPhonePreview.tsx");
+    const printAppearance = readStyle("../lib/note-print-appearance.ts");
+
+    expect(editorPane).toContain("ActiveHeadingIndicator");
+
+    for (const level of [1, 2, 3, 4, 5, 6]) {
+      const selector = level === 2
+        ? '.edgeever-editor[data-editor-theme="default"]:not([data-note-heading-style="numbered"]) .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h2[data-active-heading="true"]::before'
+        : `.edgeever-editor[data-editor-theme="default"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h${level}[data-active-heading="true"]::before`;
+      const declarations = declarationsForSelector(globals, selector);
+      expect(declarations).toContain(`content: "H${level}";`);
+      expect(declarations).toContain("position: absolute;");
+      expect(declarations).toContain("right: calc(100% + 0.5rem);");
+      expect(declarations).not.toMatch(/\bborder(?:-color)?\s*:/);
+      expect(declarations).not.toMatch(/\bbackground\s*:/);
+    }
+
+    expect(globals).toContain(
+      '.edgeever-editor[data-editor-theme="default"][data-note-heading-style="numbered"] .ProseMirror.edgeever-note-rich-editor.ProseMirror-focused[contenteditable="true"] h2[data-active-heading="true"]::after',
+    );
+    expect(globals).toContain('content: "H2 · SECTION " counter(note-prose-h2, decimal-leading-zero);');
+    expect(globals).toContain('content: "H2 · SUMMARY";');
+    expect(globals).toContain("@media (max-width: 639px)");
+    expect(globals).toContain("@media print");
+    expect(publicShare).not.toContain("edgeever-note-rich-editor");
+    expect(phonePreview).not.toContain("edgeever-note-rich-editor");
+    expect(printAppearance).not.toContain("edgeever-note-rich-editor");
   });
 
 });
