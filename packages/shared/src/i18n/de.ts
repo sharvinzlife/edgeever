@@ -1,3 +1,4 @@
+import { calendarDe } from "./fork-calendar";
 import { noteImportDe } from "./note-import";
 import { memoTemplateSeedTranslations } from "../memo-template-seeds";
 
@@ -4393,5 +4394,6 @@ export const de = {
       "diagramReadOnly": "Schreibgeschütztes Diagramm",
       "diagramReadOnlyHint": "Die visuelle Diagrammbearbeitung ist derzeit im Web und auf dem Desktop verfügbar."
     }
-  }
+  },
+  calendar: calendarDe, // fork: calendar
 } as const;

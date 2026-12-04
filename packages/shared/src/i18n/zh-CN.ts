@@ -1,3 +1,4 @@
+import { calendarZhCN } from "./fork-calendar";
 import { noteImportZhCN } from "./note-import";
 import { memoTemplateSeedTranslations } from "../memo-template-seeds";
 
@@ -4204,4 +4205,5 @@ export const zhCN = {
       diagramReadOnlyHint: "可视化图表目前请在 Web 或桌面端编辑。",
     },
   },
+  calendar: calendarZhCN, // fork: calendar
 } as const;

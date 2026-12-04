@@ -1,3 +1,4 @@
+import { calendarZhTW } from "./fork-calendar";
 import { noteImportZhTW } from "./note-import";
 import { memoTemplateSeedTranslations } from "../memo-template-seeds";
 
@@ -4204,4 +4205,5 @@ export const zhTW = {
       diagramReadOnlyHint: "視覺化圖表目前請在 Web 或桌面端編輯。",
     },
   },
+  calendar: calendarZhTW, // fork: calendar
 } as const;

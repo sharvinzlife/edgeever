@@ -1,3 +1,4 @@
+import { calendarPl } from "./fork-calendar";
 import { noteImportPl } from "./note-import";
 import { memoTemplateSeedTranslations } from "../memo-template-seeds";
 
@@ -4194,4 +4195,5 @@ export const pl = {
       diagramReadOnlyHint: "Diagramy wizualne można obecnie edytować w wersji Web i desktopowej.",
     },
   },
+  calendar: calendarPl, // fork: calendar
 } as const;

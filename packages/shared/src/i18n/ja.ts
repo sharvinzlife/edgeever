@@ -1,3 +1,4 @@
+import { calendarJa } from "./fork-calendar";
 import { noteImportJa } from "./note-import";
 import { memoTemplateSeedTranslations } from "../memo-template-seeds";
 
@@ -4194,4 +4195,5 @@ export const ja = {
       diagramReadOnlyHint: "ビジュアル図の編集は現在 Web 版とデスクトップ版で利用できます。",
     },
   },
+  calendar: calendarJa, // fork: calendar
 } as const;

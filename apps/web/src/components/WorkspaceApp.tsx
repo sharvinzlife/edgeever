@@ -174,6 +174,7 @@ const EvernoteImportGuidePane = lazy(() =>
   import("./EvernoteImportGuidePane").then((module) => ({ default: module.EvernoteImportGuidePane }))
 );
 const TagsPane = lazy(() => import("./TagsPane").then((module) => ({ default: module.TagsPane })));
+const CalendarPane = lazy(() => import("./CalendarPane").then((module) => ({ default: module.CalendarPane }))); // fork: calendar
 const TemplatesPane = lazy(() => import("./TemplatesPane").then((module) => ({ default: module.TemplatesPane })));
 const AiPromptsPane = lazy(() => import("./AiPromptsPane").then((module) => ({ default: module.AiPromptsPane })));
 const ExecutionCenterPane = lazy(() =>
@@ -553,7 +554,7 @@ export const WorkspaceApp = ({
     shortcutSettings,
   } = useWorkspacePreferences();
   const { noteProse, updateNoteProse } = useNoteProse({ demoMode });
-  const [rightView, setRightView] = useState<"editor" | "settings" | "plugins" | "assets" | "tags" | "templates" | "ai-prompts" | "execution-center" | "evernote-migration">(() =>
+  const [rightView, setRightView] = useState<"editor" | "settings" | "plugins" | "assets" | "tags" | "calendar" | "templates" | "ai-prompts" | "execution-center" | "evernote-migration">(() => // fork: calendar
     isInitialSettingsRoute
       ? "settings"
       : isInitialPluginsRoute
@@ -2544,6 +2545,14 @@ export const WorkspaceApp = ({
     setActivePane("editor");
   };
 
+  const handleOpenCalendar = () => { // fork: calendar
+    clearHiddenMobileSearch();
+    skipNextHomeRouteSyncRef.current = route.pathname !== "/";
+    navigateWorkspaceHome();
+    setRightView("calendar");
+    setActivePane("editor");
+  };
+
   const handleOpenTemplates = () => {
     clearHiddenMobileSearch();
     navigateWorkspaceTemplates();
@@ -2793,6 +2802,11 @@ export const WorkspaceApp = ({
     }
 
     if (rightView === "tags") {
+      handleCloseAssets();
+      return true;
+    }
+
+    if (rightView === "calendar") { // fork: calendar
       handleCloseAssets();
       return true;
     }
@@ -3201,6 +3215,8 @@ export const WorkspaceApp = ({
         ? t("workspace.loading.assets")
         : rightView === "tags"
           ? t("workspace.loading.tags")
+        : rightView === "calendar"
+          ? t("calendar.loading") // fork: calendar
         : rightView === "templates"
           ? t("templates.title")
         : rightView === "ai-prompts"
@@ -3318,6 +3334,7 @@ export const WorkspaceApp = ({
                   }}
                   onOpenAssets={handleOpenAssets}
                   onOpenTags={handleOpenTags}
+                  onOpenCalendar={handleOpenCalendar}
                   onOpenTemplates={handleOpenTemplates}
                   pluginHost={pluginHost}
                   onOpenPluginManager={handleOpenPluginManager}
@@ -3574,6 +3591,8 @@ export const WorkspaceApp = ({
                     <AssetsPane onClose={handleCloseAssets} repository={repository} onOpenExecutionCenter={handleOpenExecutionCenter} />
                   ) : rightView === "tags" ? (
                     <TagsPane onClose={handleCloseAssets} onSelectTag={handleSelectTag} repository={repository} onOpenExecutionCenter={handleOpenExecutionCenter} />
+                  ) : rightView === "calendar" ? ( // fork: calendar
+                    <CalendarPane onClose={handleCloseAssets} onSelectTag={handleSelectTag} repository={repository} onOpenExecutionCenter={handleOpenExecutionCenter} />
                   ) : rightView === "templates" ? (
                     <TemplatesPane
                     canCreateMemo={canCreateMemo}
