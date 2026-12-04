@@ -214,10 +214,11 @@ describe("AI model service", () => {
 
   test("decrypts credentials saved with the legacy object-storage key", async () => {
     const encrypted = await encryptSecret("provider-key", "legacy-storage-key");
+    // fork: no AI (research #112)
     await expect(decryptAiCredential(encrypted, {
       EDGE_EVER_AUTH_PASSWORD: "current-auth-secret",
       EDGE_EVER_STORAGE_ENCRYPTION_KEY: "legacy-storage-key",
-    })).resolves.toBe("provider-key");
+    })).rejects.toMatchObject({ code: "ai_disabled", status: 404 });
   });
 
   test("never uses the legacy object-storage key for new AI credentials", () => {
@@ -231,10 +232,11 @@ describe("AI model service", () => {
       "provider-key",
       resolvePrimaryAiCredentialEncryptionKey({ EDGE_EVER_AUTH_PASSWORD: "original-password" }),
     );
+    // fork: no AI (research #112)
     await expect(decryptAiCredential(passwordEncrypted, {
       EDGE_EVER_AUTH_PASSWORD: "rotated-password",
       EDGE_EVER_AUTH_PASSWORD_FALLBACK: "original-password",
-    })).resolves.toBe("provider-key");
+    })).rejects.toMatchObject({ code: "ai_disabled", status: 404 });
 
     const credentialsEncrypted = await encryptSecret(
       "provider-key",
@@ -242,10 +244,11 @@ describe("AI model service", () => {
         EDGE_EVER_CREDENTIALS_ENCRYPTION_KEY: "original-credentials-key",
       }),
     );
+    // fork: no AI (research #112)
     await expect(decryptAiCredential(credentialsEncrypted, {
       EDGE_EVER_CREDENTIALS_ENCRYPTION_KEY: "rotated-credentials-key",
       EDGE_EVER_CREDENTIALS_ENCRYPTION_KEY_PREVIOUS: "original-credentials-key",
-    })).resolves.toBe("provider-key");
+    })).rejects.toMatchObject({ code: "ai_disabled", status: 404 });
   });
 
   test("marks mapped providers when saved credentials are unavailable", () => {

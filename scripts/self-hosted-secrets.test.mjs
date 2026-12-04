@@ -46,7 +46,9 @@ describe("self-hosted credential secret persistence", () => {
       expect(resolvePrimaryAiCredentialEncryptionKey(restored)).toBe(originalKey);
 
       const encrypted = await encryptSecret("provider-key", originalKey);
-      await expect(decryptAiCredential(encrypted, restored)).resolves.toBe("provider-key");
+      // fork: no AI (research #112)
+      await expect(decryptAiCredential(encrypted, restored))
+        .rejects.toMatchObject({ code: "ai_disabled", status: 404 });
     } finally {
       await rm(dataDirectory, { recursive: true, force: true });
     }
@@ -97,7 +99,9 @@ describe("self-hosted credential secret persistence", () => {
         "provider-key",
         resolvePrimaryAiCredentialEncryptionKey({ EDGE_EVER_AUTH_PASSWORD: "original-password" }),
       );
-      await expect(decryptAiCredential(encrypted, rotated)).resolves.toBe("provider-key");
+      // fork: no AI (research #112)
+      await expect(decryptAiCredential(encrypted, rotated))
+        .rejects.toMatchObject({ code: "ai_disabled", status: 404 });
     } finally {
       await rm(dataDirectory, { recursive: true, force: true });
     }
@@ -121,7 +125,9 @@ describe("self-hosted credential secret persistence", () => {
           EDGE_EVER_CREDENTIALS_ENCRYPTION_KEY: "original-credentials-key",
         }),
       );
-      await expect(decryptAiCredential(encrypted, rotated)).resolves.toBe("provider-key");
+      // fork: no AI (research #112)
+      await expect(decryptAiCredential(encrypted, rotated))
+        .rejects.toMatchObject({ code: "ai_disabled", status: 404 });
     } finally {
       await rm(dataDirectory, { recursive: true, force: true });
     }

@@ -91,6 +91,7 @@ import { registerAuthRoutes } from "./auth-routes";
 import { registerApiTokenRoutes } from "./api-token-routes";
 import { registerObjectStorageRoutes } from "./object-storage-routes";
 import { registerAiRoutes } from "./ai-routes";
+import { registerForkNoAi } from "./fork-no-ai";
 import { registerPluginCapabilityRoutes } from "./plugin-capability-routes";
 import { registerCompanionRoutes } from "./companion-routes";
 import { registerAiPromptRoutes } from "./ai-prompt-routes";
@@ -394,6 +395,7 @@ registerImportContextGuard(app);
 registerObjectStorageRoutes(app, {
   isDemoMode: (...args) => isDemoMode(...args),
 });
+registerForkNoAi(app);
 registerAiRoutes(app, {
   isDemoMode: (...args) => isDemoMode(...args),
 });

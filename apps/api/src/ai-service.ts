@@ -30,6 +30,7 @@ import {
 import type { AiGenerationSegmentContext } from "@edgeever/shared/ai-generation-segments";
 import type { ModelMessage, UserContent } from "ai";
 import { AppError } from "./app-error";
+import { FORK_NO_AI, forkNoAiError } from "./fork-no-ai";
 import { decryptSecret } from "./secret-encryption";
 import type { DatabaseAdapter } from "./storage-contract";
 
@@ -157,6 +158,7 @@ export const decryptAiCredential = async (
   encryptedValue: string,
   environment: AiCredentialEnvironment,
 ) => {
+  if (FORK_NO_AI) throw forkNoAiError(); // fork: no AI (research #112)
   for (const key of resolveAiCredentialEncryptionKeys(environment)) {
     try {
       return await decryptSecret(encryptedValue, key);
