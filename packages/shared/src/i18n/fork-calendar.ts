@@ -21,6 +21,9 @@ export const calendarEnUS = {
   importResult: "Imported {{created}}, skipped {{skipped}} already present.",
   importFailed: "Import failed: {{message}}",
   addEntryFailed: "Could not add the entry: {{message}}",
+  loadFailed: "Could not load calendar entries: {{message}}",
+  retry: "Retry",
+  countUnavailable: "Entries could not be loaded.",
 } as const;
 
 export const calendarJa = {
@@ -43,6 +46,9 @@ export const calendarJa = {
   importResult: "{{created}} 件をインポートし、{{skipped}} 件を既存のためスキップしました。",
   importFailed: "インポートに失敗しました：{{message}}",
   addEntryFailed: "予定を追加できませんでした：{{message}}",
+  loadFailed: "カレンダーの予定を読み込めませんでした：{{message}}",
+  retry: "再試行",
+  countUnavailable: "予定を読み込めませんでした。",
 } as const;
 
 export const calendarZhCN = {
@@ -65,6 +71,9 @@ export const calendarZhCN = {
   importResult: "已导入 {{created}} 条，跳过 {{skipped}} 条已存在。",
   importFailed: "导入失败：{{message}}",
   addEntryFailed: "无法添加日程：{{message}}",
+  loadFailed: "无法加载日程：{{message}}",
+  retry: "重试",
+  countUnavailable: "无法加载日程。",
 } as const;
 
 export const calendarZhTW = {
@@ -87,6 +96,9 @@ export const calendarZhTW = {
   importResult: "已匯入 {{created}} 則，略過 {{skipped}} 則已存在。",
   importFailed: "匯入失敗：{{message}}",
   addEntryFailed: "無法新增行程：{{message}}",
+  loadFailed: "無法載入行程：{{message}}",
+  retry: "重試",
+  countUnavailable: "無法載入行程。",
 } as const;
 
 export const calendarDe = {
@@ -109,6 +121,9 @@ export const calendarDe = {
   importResult: "{{created}} importiert, {{skipped}} bereits vorhandene übersprungen.",
   importFailed: "Import fehlgeschlagen: {{message}}",
   addEntryFailed: "Eintrag konnte nicht hinzugefügt werden: {{message}}",
+  loadFailed: "Kalendereinträge konnten nicht geladen werden: {{message}}",
+  retry: "Erneut versuchen",
+  countUnavailable: "Einträge konnten nicht geladen werden.",
 } as const;
 
 export const calendarEs = {
@@ -131,6 +146,9 @@ export const calendarEs = {
   importResult: "Importados {{created}}, omitidos {{skipped}} ya presentes.",
   importFailed: "Error al importar: {{message}}",
   addEntryFailed: "No se pudo añadir la entrada: {{message}}",
+  loadFailed: "No se pudieron cargar las entradas del calendario: {{message}}",
+  retry: "Reintentar",
+  countUnavailable: "No se pudieron cargar las entradas.",
 } as const;
 
 export const calendarFr = {
@@ -153,6 +171,9 @@ export const calendarFr = {
   importResult: "{{created}} importés, {{skipped}} déjà présents ignorés.",
   importFailed: "Échec de l'import : {{message}}",
   addEntryFailed: "Impossible d'ajouter l'entrée : {{message}}",
+  loadFailed: "Impossible de charger les entrées du calendrier : {{message}}",
+  retry: "Réessayer",
+  countUnavailable: "Impossible de charger les entrées.",
 } as const;
 
 export const calendarPl = {
@@ -175,6 +196,9 @@ export const calendarPl = {
   importResult: "Zaimportowano {{created}}, pominięto {{skipped}} już istniejących.",
   importFailed: "Import nie powiódł się: {{message}}",
   addEntryFailed: "Nie udało się dodać wpisu: {{message}}",
+  loadFailed: "Nie udało się wczytać wpisów kalendarza: {{message}}",
+  retry: "Spróbuj ponownie",
+  countUnavailable: "Nie udało się wczytać wpisów.",
 } as const;
 
 export const calendarRu = {
@@ -197,4 +221,7 @@ export const calendarRu = {
   importResult: "Импортировано {{created}}, пропущено уже существующих: {{skipped}}.",
   importFailed: "Не удалось импортировать: {{message}}",
   addEntryFailed: "Не удалось добавить запись: {{message}}",
+  loadFailed: "Не удалось загрузить записи календаря: {{message}}",
+  retry: "Повторить",
+  countUnavailable: "Не удалось загрузить записи.",
 } as const;

@@ -49,11 +49,16 @@ const parseIcsDate = (value: string, params: string): { date: Date; allDay: bool
 export const parseIcs = (text: string): IcsEvent[] => {
   const events: IcsEvent[] = [];
   let current: Record<string, { value: string; params: string }> | null = null;
+  // Depth of components nested inside the current VEVENT (VALARM, ...): their properties
+  // (an alarm's own DESCRIPTION) are not the event's and are ignored.
+  let nested = 0;
   for (const line of unfold(text)) {
     if (line === "BEGIN:VEVENT") {
       current = {};
+      nested = 0;
       continue;
     }
+    // END:VEVENT closes the event even inside an unclosed nested component.
     if (line === "END:VEVENT") {
       const start = current?.DTSTART ? parseIcsDate(current.DTSTART.value, current.DTSTART.params) : null;
       if (current && start) {
@@ -70,9 +75,18 @@ export const parseIcs = (text: string): IcsEvent[] => {
         });
       }
       current = null;
+      nested = 0;
       continue;
     }
     if (!current) continue;
+    if (line.startsWith("BEGIN:")) {
+      nested += 1;
+      continue;
+    }
+    if (nested > 0) {
+      if (line.startsWith("END:")) nested -= 1;
+      continue;
+    }
     const colon = line.indexOf(":");
     if (colon <= 0) continue;
     const [name, ...params] = line.slice(0, colon).split(";");
@@ -105,4 +119,38 @@ export const icsEventToDraft = (event: IcsEvent): CalendarDraft => {
   if (event.description) lines.push(event.description);
   if (event.recurrence) lines.push(`Repeats: ${event.recurrence} (only the first date was imported)`);
   return { title, tags: [...eventDateTags(event), CALENDAR_TAG], contentMarkdown: lines.join("\n\n") };
+};
+
+// One page of the memo list; the API caps a page at 200 (MAX_MEMO_LIST_LIMIT).
+export const IMPORT_LIST_LIMIT = 200;
+
+type ListMemoTitles = (params: { tag: string; limit: number }) => Promise<{ memos: { title: string | null }[]; nextCursor: string | null }>;
+
+// Duplicate check for one import run. Each date tag's titles are listed once; drafts created
+// in this run are remembered, so a file listing the same event twice imports it once. A tag
+// with more notes than one page fails the import: a partial list would let duplicates through.
+export const createImportDeduper = (listMemos: ListMemoTitles) => {
+  const titlesByTag = new Map<string, Set<string>>();
+  const titlesFor = async (tag: string) => {
+    const known = titlesByTag.get(tag);
+    if (known) return known;
+    const { memos, nextCursor } = await listMemos({ tag, limit: IMPORT_LIST_LIMIT });
+    if (nextCursor) {
+      throw new Error(`more than ${IMPORT_LIST_LIMIT} notes are tagged ${tag}, so already-imported events cannot be checked`);
+    }
+    const titles = new Set(memos.flatMap((memo) => (memo.title ? [memo.title] : [])));
+    titlesByTag.set(tag, titles);
+    return titles;
+  };
+  return {
+    // Lists every date tag the drafts use, so a tag that cannot be checked fails the import
+    // before anything is created.
+    prefetch: async (drafts: CalendarDraft[]) => {
+      for (const tag of new Set(drafts.map((draft) => draft.tags[0]))) await titlesFor(tag);
+    },
+    isDuplicate: async (draft: CalendarDraft) => (await titlesFor(draft.tags[0])).has(draft.title),
+    remember: async (draft: CalendarDraft) => {
+      (await titlesFor(draft.tags[0])).add(draft.title);
+    },
+  };
 };
