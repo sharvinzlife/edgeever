@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { icsEventToDraft, parseIcs } from "./ics-import.ts";
+import { createImportDeduper, icsEventToDraft, IMPORT_LIST_LIMIT, parseIcs } from "./ics-import.ts";
 
 const buildIcs = (...events) =>
   [
@@ -66,5 +66,79 @@ describe("ics import", () => {
     expect(parseIcs(buildIcs(["SUMMARY:Orphan"]))).toHaveLength(0);
     const draft = icsEventToDraft(parseIcs(buildIcs(["DTSTART;VALUE=DATE:20261001"]))[0]);
     expect(draft.title).toContain("(untitled event)");
+  });
+});
+
+describe("ics import: nested components (#5519)", () => {
+  test("an alarm's DESCRIPTION after the event's does not replace it", () => {
+    const [event] = parseIcs(buildIcs([
+      "DTSTART:20261210T090000",
+      "SUMMARY:Standup",
+      "DESCRIPTION:Daily team call",
+      "BEGIN:VALARM",
+      "ACTION:DISPLAY",
+      "DESCRIPTION:Reminder",
+      "TRIGGER:-PT10M",
+      "END:VALARM",
+    ]));
+    expect(event.description).toBe("Daily team call");
+  });
+
+  test("an alarm before the event's DESCRIPTION is ignored, and the event still closes", () => {
+    const events = parseIcs(buildIcs(
+      ["DTSTART:20261210T090000", "SUMMARY:One", "BEGIN:VALARM", "DESCRIPTION:Reminder", "SUMMARY:Alarm", "END:VALARM", "DESCRIPTION:Real"],
+      ["DTSTART:20261211", "SUMMARY:Two"],
+    ));
+    expect(events.map((event) => [event.summary, event.description])).toEqual([["One", "Real"], ["Two", ""]]);
+  });
+
+  test("an alarm with no END:VALARM does not swallow the event's end", () => {
+    const events = parseIcs(buildIcs(
+      ["DTSTART:20261210T090000", "SUMMARY:One", "BEGIN:VALARM", "DESCRIPTION:Reminder"],
+      ["DTSTART:20261211", "SUMMARY:Two"],
+    ));
+    expect(events.map((event) => event.summary)).toEqual(["One", "Two"]);
+  });
+});
+
+describe("import deduper (#5519)", () => {
+  const draft = (title, tag = "2026-12-10") => ({ title, tags: [tag, "calendar"], contentMarkdown: "" });
+  const fakeList = (byTag, nextCursor = null) => {
+    const calls = [];
+    const listMemos = async ({ tag, limit }) => {
+      calls.push({ tag, limit });
+      return { memos: (byTag[tag] ?? []).map((title) => ({ title })), nextCursor };
+    };
+    return { calls, listMemos };
+  };
+
+  test("lists each date tag once and skips titles already there", async () => {
+    const { calls, listMemos } = fakeList({ "2026-12-10": ["09:00 Standup", null] });
+    const deduper = createImportDeduper(listMemos);
+    expect(await deduper.isDuplicate(draft("09:00 Standup"))).toBe(true);
+    expect(await deduper.isDuplicate(draft("10:00 Review"))).toBe(false);
+    expect(await deduper.isDuplicate(draft("Trip", "2026-12-11"))).toBe(false);
+    expect(calls).toEqual([{ tag: "2026-12-10", limit: IMPORT_LIST_LIMIT }, { tag: "2026-12-11", limit: IMPORT_LIST_LIMIT }]);
+  });
+
+  test("a draft created in this run counts as present for the rest of it", async () => {
+    const deduper = createImportDeduper(fakeList({}).listMemos);
+    expect(await deduper.isDuplicate(draft("Trip"))).toBe(false);
+    await deduper.remember(draft("Trip"));
+    expect(await deduper.isDuplicate(draft("Trip"))).toBe(true);
+  });
+
+  test("a tag with more notes than one page fails instead of guessing", async () => {
+    const deduper = createImportDeduper(fakeList({ "2026-12-10": ["a"] }, "200").listMemos);
+    await expect(deduper.isDuplicate(draft("Trip"))).rejects.toThrow("more than 200 notes are tagged 2026-12-10");
+  });
+
+  test("prefetch lists each distinct tag once, before any check", async () => {
+    const { calls, listMemos } = fakeList({});
+    const deduper = createImportDeduper(listMemos);
+    await deduper.prefetch([draft("A"), draft("B"), draft("C", "2026-12-11")]);
+    expect(calls.map((call) => call.tag)).toEqual(["2026-12-10", "2026-12-11"]);
+    expect(await deduper.isDuplicate(draft("A"))).toBe(false);
+    expect(calls).toHaveLength(2);
   });
 });

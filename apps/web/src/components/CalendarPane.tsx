@@ -17,7 +17,7 @@ import {
   moveDate,
   toDateTag,
 } from "@/lib/calendar-dates";
-import { icsEventToDraft, parseIcs, type CalendarDraft } from "@/lib/ics-import";
+import { createImportDeduper, icsEventToDraft, parseIcs, type CalendarDraft } from "@/lib/ics-import";
 
 const sameDay = (a: Date, b: Date) =>
   a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
@@ -47,6 +47,8 @@ export const CalendarPane = ({
   const today = new Date();
 
   const tagsQuery = useQuery({ queryKey: ["tags"], queryFn: () => repository.listTags() });
+  // The banner shows any failed load; counts are only marked unavailable when nothing was ever loaded.
+  const tagsLoadFailed = tagsQuery.isError && !tagsQuery.data;
   const counts = countDateTags(tagsQuery.data?.tags ?? []);
   const dateTag = toDateTag(selected);
   const selectedCount = counts.get(dateTag) ?? 0;
@@ -114,23 +116,29 @@ export const CalendarPane = ({
   const runImport = async () => {
     if (!importDrafts) return;
     setImporting(true);
+    let created = 0;
     try {
       const notebookId = await ensureCalendarNotebook();
-      let created = 0;
+      const deduper = createImportDeduper((params) => repository.listMemos(params));
+      await deduper.prefetch(importDrafts);
       let skipped = 0;
       for (const draft of importDrafts) {
-        const { memos } = await repository.listMemos({ tag: draft.tags[0], limit: 200 });
-        if (memos.some((memo) => memo.title === draft.title)) {
+        if (await deduper.isDuplicate(draft)) {
           skipped += 1;
           continue;
         }
         await repository.createMemo({ notebookId, title: draft.title, tags: draft.tags, contentMarkdown: draft.contentMarkdown });
         created += 1;
+        await deduper.remember(draft);
       }
       await invalidateCalendarData();
       setImportDrafts(null);
       setImportMessage(t("calendar.importResult", { created, skipped }));
     } catch (error) {
+      // Notes created before the failure must still show in the counts.
+      if (created > 0) {
+        await invalidateCalendarData().catch((refreshError) => console.warn("calendar: refresh after a failed import failed", refreshError));
+      }
       setImportDrafts(null);
       setImportMessage(t("calendar.importFailed", { message: errorMessage(error) }));
     } finally {
@@ -165,18 +173,25 @@ export const CalendarPane = ({
                 <ChevronRight className="h-4 w-4" />
               </Button>
             </div>
-            <Button size="sm" variant="outline" className="gap-2" onClick={() => fileInputRef.current?.click()}>
+            <Button size="sm" variant="outline" className="gap-2" onClick={() => fileInputRef.current?.click()} disabled={importing}>
               <Upload className="h-4 w-4" />{t("calendar.importIcs")}
             </Button>
             <input ref={fileInputRef} type="file" accept=".ics,text/calendar" className="hidden" onChange={handleFilePicked} />
           </div>
+
+          {tagsQuery.isError ? (
+            <div className="mb-4 flex items-center justify-between gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">
+              <span>{t("calendar.loadFailed", { message: errorMessage(tagsQuery.error) })}</span>
+              <Button size="sm" variant="outline" onClick={() => void tagsQuery.refetch()}>{t("calendar.retry")}</Button>
+            </div>
+          ) : null}
 
           {importMessage ? <p className="mb-4 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-600" role="status">{importMessage}</p> : null}
 
           <div
             role="grid"
             aria-label={t("calendar.gridLabel")}
-            className="rounded-lg border border-slate-200 bg-card p-2"
+            className={cn("rounded-lg border border-slate-200 bg-card p-2", tagsLoadFailed && "opacity-50")}
             onKeyDown={(event) => {
               if (isCalendarNavKey(event.key)) {
                 event.preventDefault();
@@ -237,7 +252,7 @@ export const CalendarPane = ({
           <div className="mt-4 rounded-lg border border-slate-200 bg-card px-4 py-4">
             <p className="text-sm font-semibold text-slate-950">{selectedLabel}</p>
             <p className="mt-1 text-xs text-slate-500">
-              {selectedCount > 0 ? t("calendar.entryCount", { count: selectedCount }) : t("calendar.noEntries")}
+              {tagsLoadFailed ? t("calendar.countUnavailable") : selectedCount > 0 ? t("calendar.entryCount", { count: selectedCount }) : t("calendar.noEntries")}
             </p>
             <div className="mt-3 flex flex-wrap gap-2">
               <Button size="sm" variant="solid" onClick={() => onSelectTag(dateTag)}>{t("calendar.openDay")}</Button>
